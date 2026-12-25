@@ -1,0 +1,18 @@
+# accelerate config for 2 x A100 80GB with DeepSpeed ZeRO-3 (bf16).
+# Usage:
+#   accelerate launch --config_file scripts/accelerate_2xa100_zero3.yaml \
+#     scripts/train_sft.py --method lora --data-dir runs/<run>/sft --output-dir runs/sft/joint-lora
+compute_environment: LOCAL_MACHINE
+distributed_type: DEEPSPEED
+deepspeed_config:
+  deepspeed_config_file: scripts/ds_zero3_bf16.json
+  zero3_init_flag: true
+  zero_stage: 3
+machine_rank: 0
+main_training_function: main
+mixed_precision: bf16
+num_machines: 1
+num_processes: 2
+rdzv_backend: static
+same_network: true
+use_cpu: false

@@ -1,0 +1,141 @@
+# Separate accuracy_first run (accuracy + p_min gates stay mandatory; only the
+# information-gain requirement is relaxed).  Never mix with the strict run: a
+# distinct run name/config hash is enforced by the run manifest.
+# Feasible route at B=1500: D_max=5, M_max=2, M_eff=2.0 -> 19,920 pairs,
+# 10,624 traces, 896,400 solver samples.
+run:
+  name: browsecomp-accuracy-first-10000
+  seed: 42
+  target_pairs: 10000
+  roots_total: 830
+  workers: 8
+  shard_count: 1
+  claim_lease_seconds: 300
+  root_max_attempts: 1
+  require_projection_pass: true
+  max_solver_samples: 950000
+  max_labeling_usd: 400.0
+  max_labeling_tokens: 2_800_000_000
+
+sampling:
+  K: 10
+  N: 8
+  tau: 0.7
+  alpha: 0.5
+  eps_ig: 0.05
+  p_min: 0.6
+  p_stop: 0.9
+  delta_tie: 0.05
+  M_max: 2
+  D_max: 5
+  B: 1500
+  gate_mode: accuracy_first
+  m_depth_schedule: null
+  early_stop_infeasible: true
+
+dedup:
+  exact: true
+  near_duplicate: true
+  near_dup_jaccard: 0.9
+  max_pairs_per_root: 500
+  near_dup_shingle_size: 3
+
+models:
+  orchestrator:
+    provider: openai
+    model: Qwen/Qwen2.5-72B-Instruct
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: VLLM_API_KEY
+    max_tokens: 512
+    timeout: 180.0
+    max_retries: 4
+    top_p: 1.0
+    response_format_json: true
+    input_usd_per_mtok: 0.10
+    output_usd_per_mtok: 0.32
+  subagent:
+    provider: openai
+    model: Qwen/Qwen2.5-72B-Instruct
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: VLLM_API_KEY
+    max_tokens: 1024
+    timeout: 240.0
+    max_retries: 4
+    top_p: 1.0
+    response_format_json: true
+    input_usd_per_mtok: 0.10
+    output_usd_per_mtok: 0.32
+  solver:
+    provider: openai
+    model: Qwen/Qwen2.5-72B-Instruct
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: VLLM_API_KEY
+    max_tokens: 768
+    timeout: 180.0
+    max_retries: 4
+    top_p: 1.0
+    response_format_json: true
+    input_usd_per_mtok: 0.10
+    output_usd_per_mtok: 0.32
+  screening:
+    provider: openai
+    model: Qwen/Qwen2.5-7B-Instruct
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: VLLM_API_KEY
+    max_tokens: 512
+    timeout: 120.0
+    max_retries: 4
+    top_p: 1.0
+    response_format_json: true
+    input_usd_per_mtok: 0.02
+    output_usd_per_mtok: 0.05
+
+llm:
+  max_concurrency: 128
+  role_concurrency:
+    orchestrator: 64
+    subagent: 64
+    solver: 128
+    screening: 64
+  requests_per_minute: 100000
+  tokens_per_minute: null
+  format_retries: 1
+  backoff_base_seconds: 1.0
+  backoff_max_seconds: 30.0
+
+tokenizer:
+  kind: hf
+  model_id: Qwen/Qwen2.5-72B-Instruct
+  revision: null
+  local_files_only: false
+  trust_remote_code: false
+
+tools:
+  kind: sqlite
+  db_path: data/browsecomp/corpus.sqlite3
+  corpus_version: null
+  top_k: 5
+  snippet_chars: 700
+  read_chars: 2400
+  max_tool_rounds: 4
+  cache: true
+
+data:
+  roots_path: data/browsecomp/roots.jsonl
+  gold_path: data/browsecomp/gold.jsonl
+  eval_fraction: 0.2
+  split_salt: browsecomp-plus-labeling-v1
+
+cascade:
+  mode: "off"
+  screen_min_p_pre: 0.25
+
+projection:
+  m_eff: 2.0
+  dedup_retention: 1.0
+  token_profile:
+    solver_input: 2000
+    solver_output: 300
+    generation_input_per_candidate: 7000
+    generation_output_per_candidate: 700
+    retry_factor: 1.0

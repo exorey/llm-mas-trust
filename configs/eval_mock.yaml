@@ -1,0 +1,63 @@
+# Deterministic held-out 7 methods x 5 evidence conditions = 35 configs.
+# Prepare the data first:
+#   PYTHONPATH=src .venv/bin/python -m mas_labeling prepare-mock --out data/mock_load --roots 321
+# Quick check (4 eval roots):
+#   PYTHONPATH=src .venv/bin/python -m mas_labeling eval --config configs/eval_mock.yaml --max-roots 4
+# Full mock matrix (64 eval roots):
+#   PYTHONPATH=src .venv/bin/python -m mas_labeling eval --config configs/eval_mock.yaml
+#
+# The seven methods and five conditions default to the exact proposal matrix
+# (see src/mas_labeling/eval/config.py).  Model profiles are mock-only; every
+# episode is deterministic and content-hashed.
+run:
+  name: eval-mock-35
+  seed: 42
+  workers: 8
+  max_rounds: 2
+  max_tool_rounds: 4
+  temperature: 0.0
+  requests_per_minute: 100000
+  max_concurrency: 64
+  format_retries: 1
+  record_dialog: true
+  record_traces: false
+  report_forced_final: true
+
+data_dir: data/mock_load
+out_dir: reports/eval_mock
+
+tools:
+  kind: sqlite
+  db_path: data/mock_load/corpus.sqlite3
+  top_k: 5
+  snippet_chars: 700
+  read_chars: 2400
+  max_tool_rounds: 4
+
+models:
+  default:
+    provider: mock
+    model: mock-70b
+    max_tokens: 512
+    temperature: 0.0
+
+# methods: default 7 (direct_sas, base_mas, prompt_only_mas, orchestrator_sft,
+#                 subagent_sft, joint_sft_no_ig, joint_sft_ig)
+# conditions: default 5 (full, gold_only, distractors_only, shuffled, empty)
+# To run a subset, uncomment and list only the methods/conditions you need:
+# methods:
+#   - name: base_mas
+#     kind: mas
+#     prompt_style: base
+#     mock_profile: base
+#   - name: joint_sft_ig
+#     kind: mas
+#     prompt_style: sft_ig
+#     mock_profile: joint_sft_ig
+# conditions:
+#   - name: full
+#     kind: full
+#     evidence_available: true
+#   - name: empty
+#     kind: empty
+#     evidence_available: false
