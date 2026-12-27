@@ -54,7 +54,7 @@ def test_every_shipped_config_loads_and_quotes_cascade_mode():
 
 
 def test_key_shipped_config_parameters_match_spec():
-    strict = load_config(ROOT / "configs" / "browsecomp_strict_a100.yaml")
+    strict = load_config(ROOT / "configs" / "browsecomp_strict.yaml")
     assert strict.sampling.K == 10
     assert strict.sampling.tau == 0.7
     assert strict.sampling.N == 8
@@ -295,8 +295,8 @@ def test_shipped_deploy_overlay_is_runtime_only_and_roles_merge(monkeypatch):
 
     for name in ("VLLM_BASE_URLS", "MODEL_ID", "SCREENING_MODEL_ID"):
         monkeypatch.delenv(name, raising=False)
-    base_path = ROOT / "configs" / "browsecomp_strict_a100.yaml"
-    deploy_path = ROOT / "configs" / "deploy" / "a100_8gpu.yaml"
+    base_path = ROOT / "configs" / "browsecomp_strict.yaml"
+    deploy_path = ROOT / "configs" / "deploy" / "8gpu.yaml"
     base = load_config(base_path)
     deployed = load_config(base_path, deploy=deploy_path)
     assert base.models.default.model == "replace-with-orchestrator-model"

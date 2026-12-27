@@ -208,7 +208,7 @@ def test_shipped_configs_load_and_projections_parse():
     for name in (
         "mock_smoke.yaml",
         "mock_load.yaml",
-        "browsecomp_strict_a100.yaml",
+        "browsecomp_strict.yaml",
         "browsecomp_accuracy_first.yaml",
         "browsecomp_screen_cascade.yaml",
         "browsecomp_strict_D5_reference.yaml",

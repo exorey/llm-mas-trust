@@ -1,125 +1,76 @@
-# Deploy & Run — mas-labeling (8 x A100 80GB)
+# Run instructions: mas-labeling
 
 ## 1. Environment
 
 ```bash
-pip install 'transformers>=4.44,<5.0' 'huggingface-hub>=0.25,<2.0'
 pip install -r requirements.txt
-pip install 'vllm>=0.6'          # separately, on the GPU host
+pip install 'vllm>=0.6'               # GPU host
 ```
 
-> `transformers` MUST be 4.x. Version 5.x removes `all_special_tokens_extended`
-> and breaks vLLM's tokenizer loading. `huggingface-hub` MUST be <2.0 or
-> `litellm`/`datasets` break.
+Keep `transformers` 4.x (5.x breaks vLLM tokenizer loading) and
+`huggingface-hub` below 2.0. Copy `.env.example` to `.env` and edit;
+`scripts/run_labeling_pool.sh` sources `.env` when present.
 
-Copy `.env.example` if needed or export variables in your shell; the run
-launcher sources `.env` when present.
-
-## 2. Prepare data (needs internet + HF_TOKEN)
+## 2. Data
 
 ```bash
-scripts/prepare_browsecomp.sh
+scripts/prepare_browsecomp.sh        # 830 BrowseComp-Plus questions to data/browsecomp (gitignored)
 ```
 
-Downloads + decrypts the 830 BrowseComp-Plus questions, builds the SQLite FTS5
-corpus. Output goes to `data/browsecomp/` (gitignored).
+## 3. Serve replicas (separate terminal)
 
-## 3. Serve vLLM replicas (separate terminal / screen)
-
-`MODEL` and `TP_SIZE` are required; there is no implicit model or TP default.
+`MODEL` and `TP_SIZE` are required. `REPLICAS = NUM_GPUS // TP_SIZE` (8 default).
 
 ```bash
-# 1 replica x 8 GPUs
-MODEL=/path/to/checkpoint TP_SIZE=8 scripts/serve_vllm_pool.sh
-# 2 replicas x 4 GPUs
-MODEL=/path/to/checkpoint TP_SIZE=4 scripts/serve_vllm_pool.sh
-# 4 replicas x 2 GPUs
-MODEL=/path/to/checkpoint TP_SIZE=2 scripts/serve_vllm_pool.sh
-# 8 replicas x 1 GPU
-MODEL=/path/to/checkpoint TP_SIZE=1 scripts/serve_vllm_pool.sh
+MODEL=/path TP_SIZE=2 scripts/serve_vllm_pool.sh    # 4 replicas, ports 8000 8001 8002 8003
+MODEL=/path TP_SIZE=4 scripts/serve_vllm_pool.sh    # 2 replicas
+MODEL=/path TP_SIZE=8 scripts/serve_vllm_pool.sh    # 1 replica
+MODEL=/path TP_SIZE=1 scripts/serve_vllm_pool.sh    # 8 replicas
 ```
 
-`REPLICAS` is derived as `NUM_GPUS // TP_SIZE` (`NUM_GPUS=8` by default;
-override `NUM_GPUS`, `GPU_IDS`, `REPLICAS`, `BASE_PORT`, `LOG_DIR`, etc.).
-Replica `i` gets its own `CUDA_VISIBLE_DEVICES` and `BASE_PORT+i`. The script
-waits for every replica to pass `GET /v1/models`, prints
-`VLLM_BASE_URLS=http://127.0.0.1:8000/v1,...`, writes
-`logs/vllm/endpoints.txt`, and stops all replicas on exit. Logs are in
-`logs/vllm/`.
+Waits for every replica to pass `GET /v1/models`, prints `VLLM_BASE_URLS=...`,
+writes `logs/vllm/endpoints.txt`, stops all replicas on exit.
+`scripts/serve_vllm_one.sh` is the single-replica wrapper.
 
-If startup hangs >20 min, check the replica logs — likely cause is
-`transformers>=5`. `scripts/serve_vllm_a100.sh` remains as a single-replica
-wrapper (`MODEL=/path/... TP=2` etc.).
+## 4. Preflight
 
-## 4. Configure endpoints and preflight
-
-Shipped BrowseComp configs contain no hardcoded model or URL. Set:
-
-```bash
-export MODEL_ID=/path/to/checkpoint
-export SCREENING_MODEL_ID=/path/to/screening-checkpoint   # only for screen cascade
-export VLLM_BASE_URLS=http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1,http://127.0.0.1:8002/v1,http://127.0.0.1:8003/v1
-export VLLM_API_KEY=EMPTY
-```
-
-Optionally use the example 8-GPU deployment overlay
-(`configs/deploy/a100_8gpu.yaml`: 32 workers, pooled endpoints, per-replica
-concurrency, lease and SQLite busy timeout; edit or copy it for your topology).
-Every overlay value is operational (runtime hash) and can change on resume.
-
-Preflight every replica URL (`/v1/models`, HTTP status, latency, and served
-model names vs the models used by the active roles; the screening model is
-also required when `cascade.mode: screen`):
+Set `MODEL_ID`, `SCREENING_MODEL_ID` (only for `cascade.mode: screen`),
+`VLLM_BASE_URLS` (match pool output), `VLLM_API_KEY=EMPTY`.
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m mas_labeling check-endpoints \
-  --config configs/browsecomp_strict_a100.yaml \
-  --deploy configs/deploy/a100_8gpu.yaml
-```
-
-Then check projection feasibility:
-
-```bash
+  --config configs/browsecomp_strict.yaml --deploy configs/deploy/8gpu.yaml
 PYTHONPATH=src .venv/bin/python -m mas_labeling project \
-  --config configs/browsecomp_strict_a100.yaml --data-dir data/browsecomp
+  --config configs/browsecomp_strict.yaml --data-dir data/browsecomp
 ```
 
-## 5. Run the labeling pipeline
+Exits 1 unless every replica is ok and served model names match the models used
+by active roles (screening included when `cascade.mode: screen`).
+
+## 5. Run
 
 ```bash
-# single process with run.workers async root loops across all replicas
-DEPLOY=configs/deploy/a100_8gpu.yaml scripts/run_labeling_a100.sh
+DEPLOY=configs/deploy/8gpu.yaml scripts/run_labeling_pool.sh
 ```
 
-Resume is the default (reuses cached LLM calls + completed nodes). Changing
-runtime settings (endpoints, workers, concurrency, rate limits, timeouts,
-retries, operational caps, `storage.busy_timeout`, paths) is allowed and logged
-as `runtime_config_changed`; changing scientific settings (sampling, dedup,
-model identity/decoding/prices, tool semantics, split, cascade) or
-`run.shard_count` is refused with `RunManifestMismatch`. Run manifests are
-schema v2 (`science_hash` + `runtime_hash`); a run directory created by the
-older combined-hash manifest is also refused — restart it with `FRESH=1`.
-`SHARDS="0,1"` is only needed for horizontal multi-process scaling.
+The example overlay: 32 workers, pooled endpoints (96 in-flight per replica,
+256 overall; roles 64/96/256/64), lease 600s, busy timeout 60s. All runtime.
 
-## 6. Export SFT examples (after labeling completes)
+Resume is the default (cached calls and completed nodes reused). Runtime
+changes (endpoints, workers, concurrency, rate limits, timeouts, caps, busy
+timeout, paths) are allowed and logged as `runtime_config_changed`. Science
+changes (sampling, dedup, model identity/decoding/prices, tool semantics,
+split, cascade) or `run.shard_count` are refused. Old combined-hash run
+directories are also refused: restart with `FRESH=1`. `SHARDS="0,1"` only for
+multi-process scaling.
+
+## 6. After
 
 ```bash
-scripts/export_sft.sh
+scripts/export_sft.sh                              # SFT role examples
+scripts/run_eval_pool.sh                           # held-out eval (optional)
+PYTHONPATH=src .venv/bin/python -m mas_labeling status --run-dir runs/<run>
 ```
-
-## 7. Held-out evaluation (optional)
-
-```bash
-scripts/run_eval_a100.sh
-```
-
-## 8. Status check (any time)
-
-```bash
-PYTHONPATH=src .venv/bin/python -m mas_labeling status --run-dir runs/<run-name>
-```
-
-`status` includes `science_hash`, `runtime_hash` and `shard_count`.
 
 ## Quick reference
 
@@ -129,6 +80,6 @@ PYTHONPATH=src .venv/bin/python -m mas_labeling status --run-dir runs/<run-name>
 | Data | `scripts/prepare_browsecomp.sh` |
 | Serve | `MODEL=... TP_SIZE=2 scripts/serve_vllm_pool.sh` |
 | Preflight | `python -m mas_labeling check-endpoints --config ... [--deploy ...]` |
-| Run | `DEPLOY=configs/deploy/a100_8gpu.yaml scripts/run_labeling_a100.sh` |
+| Run | `DEPLOY=configs/deploy/8gpu.yaml scripts/run_labeling_pool.sh` |
 | Export | `scripts/export_sft.sh` |
-| Eval | `scripts/run_eval_a100.sh` |
+| Eval | `scripts/run_eval_pool.sh` |

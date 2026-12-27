@@ -2,23 +2,24 @@
 # Run (or resume) strict dialog-trace labeling against the vLLM OpenAI server(s).
 #
 # Prerequisites:
-#   1. scripts/serve_vllm_pool.sh is serving all replicas (or a single server
-#      via scripts/serve_vllm_a100.sh) and VLLM_BASE_URLS matches the config.
+#   1. scripts/serve_vllm_one.sh (or scripts/serve_vllm_pool.sh) is serving all
+#      replicas and VLLM_BASE_URLS matches the config.
 #   2. data/browsecomp/{roots,gold}.jsonl + corpus.sqlite3 are prepared.
 #   3. `mas_labeling check-endpoints --config ... [--deploy ...]` passes and
 #      `mas_labeling project --config ... --data-dir data/browsecomp` PASSes.
 #
 # Environment:
-#   CONFIG   scientific config (default configs/browsecomp_strict_a100.yaml)
-#   DEPLOY   optional deploy overlay (e.g. configs/deploy/a100_8gpu.yaml)
+#   CONFIG   scientific config (default configs/browsecomp_strict.yaml)
+#   DEPLOY   optional deploy overlay (e.g. configs/deploy/8gpu.yaml)
 #   RUN_DIR, DATA_DIR, SHARDS, MAX_ROOTS, FRESH=1, MODEL_ID, VLLM_BASE_URLS
 #   VLLM_API_KEY (defaults to EMPTY for local vLLM)
 #
 # Resume is the default.  Changing runtime settings (endpoints, workers,
-# concurrency, rate limits, timeouts, caps, storage.busy_timeout) is allowed
-# and logged as a `runtime_config_changed` event; changing scientific settings
-# (sampling, tools semantics, model identity/decoding/prices, prompts, split)
-# is refused.  Use FRESH=1 to start over.
+# concurrency, rate limits, timeouts, retries, operational caps,
+# storage.busy_timeout, paths) is allowed and logged as a
+# `runtime_config_changed` event; changing scientific settings (sampling,
+# dedup, model identity/decoding/prices, tool semantics, split, cascade) or
+# `run.shard_count` is refused.  Use FRESH=1 to start over.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,7 +34,7 @@ PY="${PYTHON:-.venv/bin/python}"
 if [ ! -x "$PY" ]; then
   PY="$(command -v python3)"
 fi
-CONFIG="${CONFIG:-configs/browsecomp_strict_a100.yaml}"
+CONFIG="${CONFIG:-configs/browsecomp_strict.yaml}"
 DEPLOY="${DEPLOY:-}"
 RUN_DIR="${RUN_DIR:-runs/browsecomp-strict-10000}"
 DATA_DIR="${DATA_DIR:-data/browsecomp}"

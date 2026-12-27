@@ -278,8 +278,8 @@ def _proj(config_name: str, *, data: bool = False, roots_total: int | None = Non
     return projection_from_config(config, roots_total=roots_total)
 
 
-def test_shipped_browsecomp_strict_a100_route_passes_at_12948_pairs():
-    proj = _proj("browsecomp_strict_a100.yaml", roots_total=830)
+def test_shipped_browsecomp_strict_route_passes_at_12948_pairs():
+    proj = _proj("browsecomp_strict.yaml", roots_total=830)
     assert proj["verdict"] == "PASS_ANALYTIC"
     assert proj["roots_train"] == 664 and proj["roots_eval"] == 166
     assert proj["inputs"]["d_max"] == 6

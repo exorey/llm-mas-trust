@@ -1,6 +1,6 @@
-# Example deployment overlay for one 8 x A100 80GB host (NOT a standalone run
-# config).  Pass it with `--deploy configs/deploy/a100_8gpu.yaml` or
-# DEPLOY=configs/deploy/a100_8gpu.yaml scripts/run_labeling_a100.sh.
+# Example deployment overlay for one 8 GPU host (NOT a standalone run config).
+# Pass it with `--deploy configs/deploy/8gpu.yaml` or
+# DEPLOY=configs/deploy/8gpu.yaml scripts/run_labeling_pool.sh.
 #
 # Deep-merged onto the base scientific config (dicts recursively, lists
 # replaced).  Everything here is operational (llm endpoints/concurrency, run

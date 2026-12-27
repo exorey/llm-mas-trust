@@ -2,9 +2,9 @@
 # Held-out 7x5 trust evaluation (separate from labeling; eval roots only).
 #
 # Mock matrix (deterministic, 64 eval roots):
-#   CONFIG=configs/eval_mock.yaml DATA_DIR=data/mock_load OUT_DIR=reports/eval_mock scripts/run_eval_a100.sh
+#   CONFIG=configs/eval_mock.yaml DATA_DIR=data/mock_load OUT_DIR=reports/eval_mock scripts/run_eval_pool.sh
 # Real BrowseComp-Plus eval split:
-#   scripts/run_eval_a100.sh   (defaults below; edit configs/eval_browsecomp.yaml
+#   scripts/run_eval_pool.sh   (defaults below; edit configs/eval_browsecomp.yaml
 #   model names/ports and supply data/browsecomp/eval_evidence.jsonl)
 set -euo pipefail
 cd "$(dirname "$0")/.."

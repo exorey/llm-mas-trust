@@ -475,7 +475,7 @@ def step_projections() -> dict[str, Any]:
     configs = {
         "mock_smoke": ("configs/mock_smoke.yaml", ROOT / "data" / "mock_smoke", None),
         "mock_load": ("configs/mock_load.yaml", data_dir, None),
-        "browsecomp_strict_a100": ("configs/browsecomp_strict_a100.yaml", None, 830),
+        "browsecomp_strict": ("configs/browsecomp_strict.yaml", None, 830),
         "browsecomp_accuracy_first": ("configs/browsecomp_accuracy_first.yaml", None, 830),
         "browsecomp_screen_cascade": ("configs/browsecomp_screen_cascade.yaml", None, 830),
         "browsecomp_strict_D5_reference": ("configs/browsecomp_strict_D5_reference.yaml", None, 830),
@@ -511,7 +511,7 @@ def step_projections() -> dict[str, Any]:
         )
     by_name = {r["name"]: r for r in rows}
     assert by_name["mock_load"]["verdict"] == "PASS_ANALYTIC"
-    assert by_name["browsecomp_strict_a100"]["verdict"] == "PASS_ANALYTIC"
+    assert by_name["browsecomp_strict"]["verdict"] == "PASS_ANALYTIC"
     assert by_name["browsecomp_accuracy_first"]["verdict"] == "PASS_ANALYTIC"
     assert by_name["browsecomp_screen_cascade"]["verdict"] == "PASS_ANALYTIC"
     assert by_name["browsecomp_strict_D5_reference"]["verdict"] == "INSUFFICIENT"

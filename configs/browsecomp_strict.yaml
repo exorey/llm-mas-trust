@@ -2,7 +2,7 @@
 # the chosen model through a vLLM OpenAI-compatible endpoint pool.
 # Set MODEL_ID (and SCREENING_MODEL_ID if the cascade is enabled) and
 # VLLM_BASE_URLS, or pass a deploy overlay such as
-# configs/deploy/a100_8gpu.yaml.  830 roots frozen 80/20:
+# configs/deploy/8gpu.yaml.  830 roots frozen 80/20:
 # 664 train / 166 eval.  Feasible route for target 10,000 pairs at B=1200:
 #   D_max=6, M_max=3 (tree budget-clipped at 13 expanded nodes), M_eff=1.5
 #   -> 12,948 pairs, 4,980 traces, 776,880 solver samples (<= 800,000 cap).

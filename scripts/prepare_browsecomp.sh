@@ -36,4 +36,4 @@ PYTHONPATH="$PYTHONPATH" "$PY" -m mas_labeling build-corpus \
   --browsecomp
 
 echo "Done. Next: evaluate projection with" >&2
-echo "  PYTHONPATH=src $PY -m mas_labeling project --config configs/browsecomp_strict_a100.yaml --data-dir ${DATA_DIR}" >&2
+echo "  PYTHONPATH=src $PY -m mas_labeling project --config configs/browsecomp_strict.yaml --data-dir ${DATA_DIR}" >&2

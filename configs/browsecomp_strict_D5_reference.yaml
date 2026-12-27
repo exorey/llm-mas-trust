@@ -4,7 +4,7 @@
 # require_projection_pass=true so `run` refuses to start and `project` reports
 # INSUFFICIENT with the escalation options (roots_needed=821, +157 verified
 # train roots; min M_eff=1.6088; or switch to a feasible route such as
-# browsecomp_strict_a100.yaml with D_max=6 / budget-clipped 13 nodes, or
+# browsecomp_strict.yaml with D_max=6 / budget-clipped 13 nodes, or
 # browsecomp_accuracy_first.yaml with D_max=5, M_max=2, B=1500).
 run:
   name: browsecomp-strict-d5-reference
