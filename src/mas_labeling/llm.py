@@ -1,6 +1,6 @@
 """LLM request/response types, deterministic mock, and async OpenAI client.
 
-The labeling controller never loads a 70B model in-process.  On an A100 host it
+The labeling controller never loads the model in-process.  On an A100 host it
 talks over HTTP to a vLLM OpenAI-compatible server (prefix caching, continuous
 batching, tensor parallelism); in the cloud the same client talks to any
 compatible API.  Per-role semaphores, token buckets, retries and budget
@@ -279,8 +279,377 @@ def _estimate_tokens(messages: list[dict[str, str]]) -> int:
     return sum(len(str(m.get("content", ""))) for m in messages) // 3 + 8
 
 
+@dataclass(frozen=True)
+class ResolvedEndpoint:
+    """One concrete OpenAI-compatible replica URL with its auth/limit policy."""
+
+    base_url: str
+    api_key: str = field(repr=False)
+    max_concurrency: int
+    name: str | None = None
+    api_key_env: str | None = None
+
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+
+
+def _is_local_url(base_url: str) -> bool:
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_HOSTS or host.startswith("127.")
+
+
+def resolve_model_endpoints(
+    model_config: ModelConfig,
+    llm_config: LLMConfig,
+    *,
+    api_key: str | None = None,
+) -> list[ResolvedEndpoint]:
+    """Resolve a role's endpoint pool.
+
+    Precedence: model.endpoint (named registry entry) > model.base_urls >
+    model.base_url > llm.default_endpoint > llm.endpoints[...].  The named
+    endpoint registry is the recommended configuration; legacy single-URL
+    model configs keep working unchanged.
+    """
+    urls: list[str] = []
+    key_env: str | None = model_config.api_key_env
+    max_concurrency = int(llm_config.max_concurrency)
+    endpoint_name: str | None = None
+    endpoint_cfg = None
+
+    if model_config.endpoint is not None:
+        endpoint_name = model_config.endpoint
+        endpoint_cfg = llm_config.endpoints.get(endpoint_name)
+        if endpoint_cfg is None:
+            raise ValueError(
+                f"model endpoint {endpoint_name!r} is not defined in llm.endpoints"
+            )
+    elif model_config.base_urls:
+        urls = list(model_config.base_urls)
+    elif model_config.base_url:
+        urls = [model_config.base_url]
+    elif llm_config.default_endpoint is not None:
+        endpoint_name = llm_config.default_endpoint
+        endpoint_cfg = llm_config.endpoints.get(endpoint_name)
+        if endpoint_cfg is None:
+            raise ValueError(
+                f"llm.default_endpoint={endpoint_name!r} is not defined in llm.endpoints"
+            )
+
+    if endpoint_cfg is not None:
+        urls = list(endpoint_cfg.base_urls)
+        if endpoint_cfg.api_key_env is not None:
+            key_env = endpoint_cfg.api_key_env
+        if endpoint_cfg.max_concurrency is not None:
+            max_concurrency = int(endpoint_cfg.max_concurrency)
+
+    env_name = key_env or "OPENAI_API_KEY"
+    fallback_key = api_key if api_key is not None else os.environ.get(env_name)
+    if not urls:
+        if not fallback_key:
+            raise RuntimeError(f"missing API key: export {env_name}")
+        raise ValueError(
+            f"model {model_config.model!r} has no base URL: configure "
+            "llm.endpoints + llm.default_endpoint (or models.<role>.endpoint / base_urls)"
+        )
+
+    deduped: list[str] = []
+    for url in urls:
+        cleaned = str(url).strip().rstrip("/")
+        if cleaned and cleaned not in deduped:
+            deduped.append(cleaned)
+    resolved: list[ResolvedEndpoint] = []
+    for url in deduped:
+        key = api_key if api_key is not None else os.environ.get(env_name)
+        if not key and _is_local_url(url):
+            key = "EMPTY"
+        if not key:
+            raise RuntimeError(f"missing API key: export {env_name}")
+        resolved.append(
+            ResolvedEndpoint(
+                base_url=url,
+                api_key=key,
+                max_concurrency=max(1, max_concurrency),
+                name=endpoint_name,
+                api_key_env=key_env,
+            )
+        )
+    return resolved
+
+
+def _model_names_match(expected: str, served: str) -> bool:
+    left = str(expected or "").strip().lower()
+    right = str(served or "").strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    return left.rsplit("/", 1)[-1] == right.rsplit("/", 1)[-1]
+
+
+def probe_endpoint(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """GET {base_url}/models and return health, latency and served model ids."""
+    import json as _json
+    import time as _time
+    import urllib.error
+    import urllib.request
+
+    url = str(base_url).rstrip("/") + "/models"
+    started = _time.perf_counter()
+    result: dict[str, Any] = {
+        "base_url": str(base_url).rstrip("/"),
+        "ok": False,
+        "status_code": None,
+        "latency_ms": None,
+        "served_models": [],
+        "error": None,
+    }
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", 200))
+            body = response.read().decode("utf-8", errors="replace")
+        result["status_code"] = status
+        result["latency_ms"] = round((_time.perf_counter() - started) * 1000.0, 2)
+        try:
+            payload = _json.loads(body)
+        except ValueError as exc:
+            result["error"] = f"invalid JSON from {url}: {exc}"
+            return result
+        data = payload.get("data") if isinstance(payload, dict) else None
+        served: list[str] = []
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    served.append(str(item["id"]))
+        result["served_models"] = served
+        result["ok"] = 200 <= status < 300
+        if result["ok"] and not served:
+            result["error"] = f"{url} returned no model ids"
+    except urllib.error.HTTPError as exc:
+        result["status_code"] = int(exc.code)
+        result["latency_ms"] = round((_time.perf_counter() - started) * 1000.0, 2)
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:  # pragma: no cover - best effort
+            detail = ""
+        result["error"] = f"HTTP {exc.code} from {url}" + (f": {detail}" if detail else "")
+    except Exception as exc:
+        result["latency_ms"] = round((_time.perf_counter() - started) * 1000.0, 2)
+        result["error"] = f"{exc.__class__.__name__}: {exc}"
+    return result
+
+
+def check_config_endpoints(config: Any, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Preflight every replica URL of a LabelingConfig's openai roles."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    roles_info: dict[str, Any] = {}
+    targets: dict[tuple[str, str], dict[str, Any]] = {}
+    errors: list[str] = []
+    for role in ("orchestrator", "subagent", "solver", "screening", "judge"):
+        mc = config.model_for(role)
+        if mc.provider == "mock":
+            roles_info[role] = {"provider": "mock", "model": mc.model}
+            continue
+        try:
+            endpoints = resolve_model_endpoints(mc, config.llm)
+        except Exception as exc:
+            roles_info[role] = {
+                "provider": mc.provider,
+                "model": mc.model,
+                "error": str(exc),
+            }
+            errors.append(f"{role}: {exc}")
+            continue
+        roles_info[role] = {
+            "provider": mc.provider,
+            "model": mc.model,
+            "endpoints": [ep.base_url for ep in endpoints],
+        }
+        for ep in endpoints:
+            key = (ep.base_url, ep.api_key)
+            target = targets.get(key)
+            if target is None:
+                target = {
+                    "base_url": ep.base_url,
+                    "api_key": ep.api_key,
+                    "roles": [],
+                    "role_models": {},
+                    "expected_models": set(),
+                }
+                targets[key] = target
+            target["roles"].append(role)
+            target["role_models"][role] = mc.model
+            target["expected_models"].add(mc.model)
+
+    default_model = config.models.default.model
+    cascade_mode = getattr(getattr(config, "cascade", None), "mode", "off")
+    core_roles = {"orchestrator", "subagent", "solver", "judge"}
+    results: list[dict[str, Any]] = []
+
+    def _checked_models(target: dict[str, Any]) -> list[str]:
+        expected_models = sorted(target["expected_models"])
+        if cascade_mode == "screen":
+            return expected_models
+        core_models = sorted(
+            {
+                model
+                for role, model in target["role_models"].items()
+                if role in core_roles
+            }
+        )
+        # On an endpoint shared with active core roles, an unused screening
+        # model (or the screening placeholder when cascade.mode == "off") must
+        # not fail preflight.  A screening-only endpoint is still checked so
+        # operators can validate it before enabling the cascade.
+        return core_models or expected_models
+
+    def _probe(target: dict[str, Any]) -> dict[str, Any]:
+        probed = probe_endpoint(target["base_url"], target["api_key"], timeout=timeout)
+        expected_models = sorted(target["expected_models"])
+        check_models = _checked_models(target)
+        model_match = bool(probed["served_models"]) and all(
+            any(_model_names_match(model, served) for served in probed["served_models"])
+            for model in check_models
+        )
+        probed.update(
+            {
+                "roles": sorted(target["roles"]),
+                "expected_models": expected_models,
+                "checked_models": check_models,
+                "model_match": model_match,
+            }
+        )
+        return probed
+
+    if targets:
+        with ThreadPoolExecutor(max_workers=min(16, len(targets))) as pool:
+            results = list(pool.map(_probe, targets.values()))
+        results.sort(key=lambda item: item["base_url"])
+    ok = not errors and all(row["ok"] and row["model_match"] for row in results)
+    return {
+        "ok": ok,
+        "default_model": default_model,
+        "roles": roles_info,
+        "endpoints": results,
+        "errors": errors,
+    }
+
+
+class _EndpointState:
+    def __init__(self, spec: ResolvedEndpoint, *, timeout: float):
+        from openai import AsyncOpenAI
+
+        self.spec = spec
+        self.client = AsyncOpenAI(
+            api_key=spec.api_key,
+            base_url=spec.base_url,
+            timeout=timeout,
+            max_retries=0,  # wrapper owns retries/backoff/rate limits/failover
+        )
+        self.semaphore = asyncio.Semaphore(spec.max_concurrency)
+        self.inflight = 0
+        self.requests = 0
+        self.failures = 0
+
+
+class EndpointPool:
+    """Shared pool of OpenAI-compatible replicas.
+
+    Routing is least-inflight with round-robin tie-breaking across replicas.
+    Each replica has its own AsyncOpenAI connection and concurrency semaphore;
+    the pool can be shared by several role clients so per-endpoint limits are
+    enforced across roles.
+    """
+
+    def __init__(self, endpoints: list[ResolvedEndpoint], *, timeout: float = 180.0):
+        if not endpoints:
+            raise ValueError("EndpointPool requires at least one endpoint")
+        self._states = [_EndpointState(ep, timeout=timeout) for ep in endpoints]
+        self._rr = 0
+
+    @property
+    def states(self) -> list[_EndpointState]:
+        return list(self._states)
+
+    def endpoint_stats(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "base_url": state.spec.base_url,
+                "name": state.spec.name,
+                "max_concurrency": state.spec.max_concurrency,
+                "inflight": state.inflight,
+                "requests": state.requests,
+                "failures": state.failures,
+            }
+            for state in self._states
+        ]
+
+    def select(self, *, exclude: set[int] | None = None) -> int:
+        n = len(self._states)
+        excluded = exclude or set()
+        candidates = [i for i in range(n) if i not in excluded]
+        if not candidates:
+            candidates = list(range(n))
+        start = self._rr % n
+        ordered = [(start + offset) % n for offset in range(n)]
+        ordered = [i for i in ordered if i in candidates]
+        min_inflight = min(self._states[i].inflight for i in ordered)
+        for i in ordered:
+            if self._states[i].inflight == min_inflight:
+                self._rr = (i + 1) % n
+                return i
+        return ordered[0]
+
+    async def create(self, endpoint_idx: int, kwargs: dict[str, Any]) -> Any:
+        state = self._states[endpoint_idx]
+        async with state.semaphore:
+            state.inflight += 1
+            state.requests += 1
+            try:
+                return await state.client.chat.completions.create(**kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                state.failures += 1
+                raise
+            finally:
+                state.inflight -= 1
+
+    async def close(self) -> None:
+        for state in self._states:
+            try:
+                await state.client.close()
+            except Exception:  # pragma: no cover - best effort
+                pass
+
+
 class OpenAICompatibleClient:
-    """Async OpenAI-compatible client for vLLM (A100) or hosted APIs."""
+    """Async OpenAI-compatible client for vLLM (A100) or hosted APIs.
+
+    With multiple endpoints it routes each call to the least-inflight replica
+    and retries transient failures on a different replica.  The cache key in
+    `LLMRequest` is endpoint-independent, so failover never changes traces.
+    """
 
     def __init__(
         self,
@@ -289,50 +658,45 @@ class OpenAICompatibleClient:
         *,
         rate_limiter: AsyncRateLimiter | None = None,
         api_key: str | None = None,
+        endpoint_pool: EndpointPool | None = None,
     ):
         if model_config.provider != "openai":
             raise ValueError("OpenAICompatibleClient requires provider=openai")
         try:
-            from openai import AsyncOpenAI
+            import openai  # noqa: F401
         except ImportError as exc:  # pragma: no cover
             raise RuntimeError("openai package is required for provider=openai") from exc
-        key = api_key
-        if key is None and model_config.api_key_env:
-            key = os.environ.get(model_config.api_key_env)
-        base_url = model_config.base_url
-        local = bool(base_url) and any(
-            host in base_url for host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-        )
-        if not key and local:
-            key = "EMPTY"
-        if not key:
-            raise RuntimeError(
-                f"missing API key: export {model_config.api_key_env or 'OPENAI_API_KEY'}"
-            )
         self.model_config = model_config
         self.llm_config = llm_config
         self.rate_limiter = rate_limiter
-        self._client = AsyncOpenAI(
-            api_key=key,
-            base_url=base_url,
-            timeout=model_config.timeout,
-            max_retries=0,  # this wrapper owns retries/backoff/rate limits
-        )
-        self._semaphore = asyncio.Semaphore(llm_config.max_concurrency)
+        if endpoint_pool is None:
+            endpoints = resolve_model_endpoints(model_config, llm_config, api_key=api_key)
+            endpoint_pool = EndpointPool(endpoints, timeout=model_config.timeout)
+            self._owns_pool = True
+        else:
+            self._owns_pool = False
+        self._pool = endpoint_pool
+
+    @property
+    def endpoint_stats(self) -> list[dict[str, Any]]:
+        return self._pool.endpoint_stats()
 
     async def close(self) -> None:
-        try:
-            await self._client.close()
-        except Exception:  # pragma: no cover - best effort
-            pass
+        if self._owns_pool:
+            await self._pool.close()
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         last_error: Exception | None = None
-        for attempt in range(1, self.model_config.max_retries + 2):
+        max_attempts = self.model_config.max_retries + 1
+        last_failed: int | None = None
+        for attempt in range(1, max_attempts + 1):
             token_estimate = _estimate_tokens(request.messages) + request.max_tokens
             if self.rate_limiter:
                 await self.rate_limiter.acquire(token_estimate)
             started = time.perf_counter()
+            endpoint_idx = self._pool.select(
+                exclude={last_failed} if last_failed is not None else None
+            )
             try:
                 kwargs: dict[str, Any] = {
                     "model": request.model,
@@ -340,6 +704,7 @@ class OpenAICompatibleClient:
                     "temperature": request.temperature,
                     "max_tokens": request.max_tokens,
                     "top_p": self.model_config.top_p,
+                    "timeout": self.model_config.timeout,
                 }
                 if request.seed is not None:
                     kwargs["seed"] = int(request.seed)
@@ -347,8 +712,7 @@ class OpenAICompatibleClient:
                     kwargs["response_format"] = {"type": "json_object"}
                 if self.model_config.extra_body:
                     kwargs["extra_body"] = self.model_config.extra_body
-                async with self._semaphore:
-                    completion = await self._client.chat.completions.create(**kwargs)
+                completion = await self._pool.create(endpoint_idx, kwargs)
                 choice = completion.choices[0]
                 text = choice.message.content or ""
                 usage = completion.usage
@@ -381,6 +745,7 @@ class OpenAICompatibleClient:
                 if self.rate_limiter:
                     await self.rate_limiter.refund_tokens(token_estimate, 0)
                 last_error = exc
+                last_failed = endpoint_idx
                 status = getattr(exc, "status_code", None)
                 name = exc.__class__.__name__.lower()
                 transient = (
@@ -391,7 +756,7 @@ class OpenAICompatibleClient:
                         for key in ("timeout", "connection", "ratelimit", "internalserver")
                     )
                 )
-                if not transient or attempt > self.model_config.max_retries:
+                if not transient or attempt >= max_attempts:
                     raise
                 retry_after = None
                 response = getattr(exc, "response", None)
@@ -418,11 +783,15 @@ def build_client(
     *,
     mock_llm: MockLLM | None = None,
     rate_limiter: AsyncRateLimiter | None = None,
+    endpoint_pool: EndpointPool | None = None,
 ):
     if model_config.provider == "mock":
         if mock_llm is None:
             raise ValueError("mock provider needs a MockLLM instance")
         return mock_llm
     return OpenAICompatibleClient(
-        model_config, llm_config, rate_limiter=rate_limiter
+        model_config,
+        llm_config,
+        rate_limiter=rate_limiter,
+        endpoint_pool=endpoint_pool,
     )

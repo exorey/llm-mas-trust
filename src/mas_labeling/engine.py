@@ -2,8 +2,11 @@
 
 Per node (root depth = 1, leaves at depth >= D_max):
   1. stop checks (max depth, per-root/run sample budget);
-  2. optional cheap screening baseline (never used in exported metrics);
-  3. one baseline of K strong-solver samples at immutable s_pre;
+  2. optional cheap screening baseline (root only; never used in exported metrics);
+  3. baseline p_pre: the root samples K strong-solver answers at its empty
+     s_pre; every non-root node inherits n_pre from the parent candidate it
+     was selected from (child s_pre == parent candidate s_post, so n_post is
+     the baseline already measured - no resampling, no budget charge);
   4. saturation stop (p_pre >= p_stop) and exact early-stop when no n_post in
      0..K can pass the configured gates;
   5. N candidates at fixed s_pre (orchestrator question + subagent tool loop);
@@ -11,7 +14,8 @@ Per node (root depth = 1, leaves at depth >= D_max):
   7. hard gates (accuracy gate always on), deterministic near-dup dedup before
      selection, quota, budget-aware adaptive M;
   8. selected pairs persisted atomically with the node checkpoint, then DFS
-     over children reconstructed as s_pre' = s_pre (+) pair.
+     over children reconstructed as s_pre' = s_pre (+) pair; each child
+     inherits its parent candidate's n_post as n_pre.
 
 Ground truth lives only in `Scorer`; solver prompts, candidate prompts, tool
 messages, caches and exports never receive it.
@@ -302,7 +306,7 @@ class LabelingEngine:
                 role=role,
                 messages=messages,
                 model=model_cfg.model,
-                temperature=self.config.sampling.tau,
+                temperature=self.config.temperature_for(role),
                 max_tokens=model_cfg.max_tokens,
                 seed=seed,
                 sample_slot="solver" if role == "solver" else role,
@@ -347,13 +351,13 @@ class LabelingEngine:
         if action == "search":
             requested_k = payload.get("top_k")
             top_k = int(requested_k) if requested_k is not None else tools.top_k
-            top_k = max(1, min(top_k, tools.top_k))
+            top_k = max(1, min(top_k, tools.agent_max_top_k))
             return {"query": str(payload["query"]).strip(), "top_k": top_k}
         requested_offset = payload.get("offset")
         requested_limit = payload.get("limit")
         offset = max(0, int(requested_offset)) if requested_offset is not None else 0
         limit = int(requested_limit) if requested_limit is not None else tools.read_chars
-        limit = max(100, min(limit, tools.read_chars))
+        limit = max(tools.min_read_chars, min(limit, tools.read_chars))
         return {"docid": str(payload["docid"]).strip(), "offset": offset, "limit": limit}
 
     def _execute_tool_cached(
@@ -371,13 +375,22 @@ class LabelingEngine:
         tools = self.config.tools
         cache_key = sha256_json(
             {
-                "tool_version": 1,
+                "tool_version": 2,
                 "corpus_version": self.corpus_version,
                 "action": action,
                 "payload": normalized,
                 "top_k": tools.top_k,
+                "max_top_k": tools.max_top_k,
                 "snippet_chars": tools.snippet_chars,
+                "snippet_tokens": tools.snippet_tokens,
                 "read_chars": tools.read_chars,
+                "min_read_chars": tools.min_read_chars,
+                "max_search_terms": tools.max_search_terms,
+                "flat_score_fanout": tools.flat_score_fanout,
+                "fanout_top_k": tools.fanout_top_k,
+                "flat_score_window": tools.flat_score_window,
+                "flat_score_epsilon": tools.flat_score_epsilon,
+                "read_zero_offset_tail_chars": tools.read_zero_offset_tail_chars,
             }
         )
         if tools.cache:
@@ -409,7 +422,8 @@ class LabelingEngine:
         node_id: str,
     ) -> dict[str, Any]:
         state_hash = state.state_hash()
-        tau = self.config.sampling.tau
+        tau = self.config.temperature_for("orchestrator")
+        sub_tau = self.config.temperature_for("subagent")
         metadata_base = {
             "state_hash": state_hash,
             "candidate_idx": candidate_idx,
@@ -467,7 +481,7 @@ class LabelingEngine:
         force_final = False
         final_answer: str | None = None
         step_idx = 0
-        max_steps = max_tool_rounds + 3
+        max_steps = max_tool_rounds + self.config.tools.finalize_grace_steps
         while step_idx < max_steps:
             seed = stable_seed(
                 self.master_seed, "subagent", state_hash, candidate_idx, step_idx
@@ -476,7 +490,7 @@ class LabelingEngine:
                 role="subagent",
                 messages=list(messages),
                 model=sub_cfg.model,
-                temperature=tau,
+                temperature=sub_tau,
                 max_tokens=sub_cfg.max_tokens,
                 seed=seed,
                 sample_slot="subagent",
@@ -599,6 +613,8 @@ class LabelingEngine:
         node_id: str,
         parent_node_id: str | None,
         state: AgentState,
+        inherited_n_pre: int | None = None,
+        inherited_candidate_idx: int | None = None,
     ) -> dict[str, Any]:
         cfg = self.config
         sampling = cfg.sampling
@@ -607,6 +623,14 @@ class LabelingEngine:
         state_hash = state.state_hash()
         k = sampling.K
         n = sampling.N
+        inherited_baseline = inherited_n_pre is not None
+        if inherited_baseline:
+            if depth == 1:
+                raise ValueError("root node cannot inherit a baseline")
+            if not 0 <= int(inherited_n_pre) <= k:
+                raise ValueError(
+                    f"inherited n_pre={inherited_n_pre} is outside [0, {k}]"
+                )
 
         self.sampler.reset_node_counters(root_uid, node_id)
 
@@ -639,8 +663,11 @@ class LabelingEngine:
         # ---- stop check: atomic per-root and run-level sample budget.
         # A screening call is charged to the same sample budget as a strong
         # solver sample, so B always bounds total solver/screening samples.
-        unit = k * (n + 1)
-        screening_k = k if cfg.cascade.mode == "screen" else 0
+        # A non-root node inherits its baseline from the parent candidate's
+        # n_post (same state), so it needs only K*N new samples for its own
+        # candidates and skips screening entirely.
+        unit = k * n + (0 if inherited_baseline else k)
+        screening_k = k if (cfg.cascade.mode == "screen" and not inherited_baseline) else 0
         reserved, reserve_reason = self.storage.reserve_node_budget(
             root_uid=root_uid,
             node_id=node_id,
@@ -686,9 +713,11 @@ class LabelingEngine:
             return result
 
         # ---- optional cheap screening cascade (never enters exported metrics)
+        # Root only: an inherited node already knows its strong-solver p_pre
+        # from the parent candidate's n_post, so there is nothing to screen.
         screening_samples = 0
         screening_baseline = None
-        if cfg.cascade.mode == "screen":
+        if cfg.cascade.mode == "screen" and not inherited_baseline:
             n_screen = await self._sample_solver_counts(
                 state,
                 role="screening",
@@ -736,13 +765,31 @@ class LabelingEngine:
                 )
                 return result
 
-        # ---- baseline: K solver samples on immutable s_pre
-        n_pre = await self._sample_solver_counts(
-            state, role="solver", root_uid=root_uid, root=root, node_id=node_id
-        )
+        # ---- baseline p_pre: the root samples K solver answers at its empty
+        # s_pre.  Every non-root node's s_pre is exactly the parent candidate's
+        # s_post, whose n_post was already measured when that candidate was
+        # evaluated: reuse that count instead of resampling the same state
+        # (resampling spent K samples of budget B and K solver/judge cache
+        # lookups to reproduce an identical number).
+        if inherited_baseline:
+            n_pre = int(inherited_n_pre)
+            baseline_source = "inherited_parent_post"
+            baseline_solver_samples = 0
+        else:
+            n_pre = await self._sample_solver_counts(
+                state, role="solver", root_uid=root_uid, root=root, node_id=node_id
+            )
+            baseline_source = "sampled_root" if depth == 1 else "sampled_fallback"
+            baseline_solver_samples = k
         p_pre = smoothed_p(n_pre, k, sampling.alpha)
         var_pre = bernoulli_var(p_pre)
         baseline = {"n_pre": n_pre, "p_pre": p_pre, "var_pre": var_pre}
+        baseline_extra: dict[str, Any] = {
+            "baseline_source": baseline_source,
+            "baseline_inherited": inherited_baseline,
+        }
+        if inherited_baseline:
+            baseline_extra["inherited_candidate_idx"] = inherited_candidate_idx
         low_baseline = bool(p_pre < sampling.p_min)
         if low_baseline:
             # Required monitoring hook: log low-baseline-pass-rate nodes so a
@@ -751,7 +798,13 @@ class LabelingEngine:
                 "low_baseline",
                 root_uid=root_uid,
                 node_id=node_id,
-                payload={"depth": depth, "n_pre": n_pre, "p_pre": p_pre, "p_min": sampling.p_min},
+                payload={
+                    "depth": depth,
+                    "n_pre": n_pre,
+                    "p_pre": p_pre,
+                    "p_min": sampling.p_min,
+                    "baseline_source": baseline_source,
+                },
             )
 
         # ---- stop check: saturation
@@ -770,10 +823,11 @@ class LabelingEngine:
             result["stats"] = self._node_stats(
                 root_uid=root_uid,
                 node_id=node_id,
-                solver_samples=k,
+                solver_samples=baseline_solver_samples,
                 screening_samples=screening_samples,
                 branches_pruned=1,
                 low_baseline=low_baseline,
+                extra=dict(baseline_extra),
             )
             self.storage.commit_node(
                 root_uid=root_uid,
@@ -783,7 +837,7 @@ class LabelingEngine:
                 stop_reason="saturation",
                 result=result,
                 pairs=[],
-                actual_solver_samples=k + screening_samples,
+                actual_solver_samples=baseline_solver_samples + screening_samples,
             )
             return result
 
@@ -812,11 +866,11 @@ class LabelingEngine:
                 result["stats"] = self._node_stats(
                     root_uid=root_uid,
                     node_id=node_id,
-                    solver_samples=k,
+                    solver_samples=baseline_solver_samples,
                     screening_samples=screening_samples,
                     branches_pruned=1,
                     low_baseline=low_baseline,
-                    extra={"feasible_post": []},
+                    extra={**baseline_extra, "feasible_post": []},
                 )
                 self.storage.commit_node(
                     root_uid=root_uid,
@@ -826,7 +880,7 @@ class LabelingEngine:
                     stop_reason="no_feasible_post",
                     result=result,
                     pairs=[],
-                    actual_solver_samples=k + screening_samples,
+                    actual_solver_samples=baseline_solver_samples + screening_samples,
                 )
                 return result
 
@@ -961,7 +1015,7 @@ class LabelingEngine:
 
         # ---- quota and adaptive M cap (depth schedule + budget pressure)
         used_before = self.storage.samples_used_for_root(root_uid)
-        actual_solver_samples = k + k * len(valid_runs)
+        actual_solver_samples = baseline_solver_samples + k * len(valid_runs)
         actual_charged = actual_solver_samples + screening_samples
         remaining_after_round = max(
             0, sampling.B - (used_before + actual_charged)
@@ -974,7 +1028,6 @@ class LabelingEngine:
             n_candidates=n,
             m_max=sampling.M_max,
             m_depth_schedule=sampling.m_depth_schedule,
-            screening_k=screening_k,
         )
         quota_left = max(0, int(dedup_cfg.max_pairs_per_root) - len(existing_pairs))
         quota_limited = quota_left < m_cap
@@ -1160,6 +1213,7 @@ class LabelingEngine:
                 "samples_charged": actual_charged,
                 "feasible_post_nonempty": True,
                 "tied_with_best": list(selection.tied_with_best),
+                **baseline_extra,
             },
         )
         result["stats"]["candidate_selected"] = len(selected_list)
@@ -1184,12 +1238,22 @@ class LabelingEngine:
         root_state = AgentState(query=root["query"])
         root_hash = root_state.state_hash()
         root_node_id = node_id_for(root_uid, None, root_hash)
-        # stack entries: (node_id, state, parent_node_id)
-        stack: list[tuple[str, AgentState, str | None]] = [
-            (root_node_id, root_state, None)
+        # stack entries:
+        #   (node_id, state, parent_node_id, inherited_n_pre, inherited_candidate_idx)
+        # The root samples its own baseline.  Every child node's s_pre is the
+        # parent candidate's s_post, so its baseline n_pre is that candidate's
+        # already measured n_post - no resampling and no extra budget charge.
+        stack: list[tuple[str, AgentState, str | None, int | None, int | None]] = [
+            (root_node_id, root_state, None, None, None)
         ]
         while stack:
-            node_id, state, parent_node_id = stack.pop()
+            (
+                node_id,
+                state,
+                parent_node_id,
+                inherited_n_pre,
+                inherited_candidate_idx,
+            ) = stack.pop()
             existing = self.storage.get_node(node_id)
             if existing is not None and existing.get("status") == "complete":
                 result = existing["result"]
@@ -1199,15 +1263,32 @@ class LabelingEngine:
                     node_id=node_id,
                     parent_node_id=parent_node_id,
                     state=state,
+                    inherited_n_pre=inherited_n_pre,
+                    inherited_candidate_idx=inherited_candidate_idx,
                 )
             selected_records = result.get("selected_records") or []
+            n_post_by_candidate = {
+                int(cand["i"]): cand.get("n_post")
+                for cand in (result.get("candidates") or [])
+                if cand.get("n_post") is not None
+            }
             for rec in reversed(selected_records):
                 child_state = state.extend(rec["question"], rec["answer"])
                 if child_state.state_hash() != rec["state_hash_post"]:
                     raise RuntimeError(
                         f"resume state hash mismatch for node {rec['child_node_id']}"
                     )
-                stack.append((rec["child_node_id"], child_state, node_id))
+                cand_idx = int(rec["candidate_idx"])
+                n_post = n_post_by_candidate.get(cand_idx)
+                stack.append(
+                    (
+                        rec["child_node_id"],
+                        child_state,
+                        node_id,
+                        int(n_post) if n_post is not None else None,
+                        cand_idx,
+                    )
+                )
 
     async def _heartbeat(
         self, root_uid: str, worker_id: str, lease_seconds: int, lost: asyncio.Event

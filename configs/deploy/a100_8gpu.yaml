@@ -1,0 +1,32 @@
+# Example deployment overlay for one 8 x A100 80GB host (NOT a standalone run
+# config).  Pass it with `--deploy configs/deploy/a100_8gpu.yaml` or
+# DEPLOY=configs/deploy/a100_8gpu.yaml scripts/run_labeling_a100.sh.
+#
+# Deep-merged onto the base scientific config (dicts recursively, lists
+# replaced).  Everything here is operational (llm endpoints/concurrency, run
+# workers/lease, storage busy timeout) and therefore lives in the runtime hash:
+# resuming after changing it is allowed and logged as `runtime_config_changed`.
+#
+# Match VLLM_BASE_URLS to the output of scripts/serve_vllm_pool.sh.  The
+# default below assumes 4 replicas x TP=2 (ports 8000-8003) on 8 GPUs; for
+# TP=1 x 8 replicas set VLLM_BASE_URLS to ports 8000-8007, for TP=4 x 2
+# replicas ports 8000-8001, for TP=8 x 1 replica just port 8000.
+run:
+  workers: 32
+  claim_lease_seconds: 600
+
+llm:
+  endpoints:
+    local:
+      base_urls: "${VLLM_BASE_URLS:-http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1,http://127.0.0.1:8002/v1,http://127.0.0.1:8003/v1}"
+      max_concurrency: 96
+  max_concurrency: 256
+  role_concurrency:
+    orchestrator: 64
+    subagent: 96
+    solver: 256
+    screening: 64
+  requests_per_minute: 100000
+
+storage:
+  busy_timeout: 60.0

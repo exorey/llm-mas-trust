@@ -26,6 +26,10 @@ from .config import (
     LabelingConfig,
     config_hash as compute_config_hash,
     config_to_dict,
+    runtime_config_diff,
+    runtime_config_to_dict,
+    runtime_hash,
+    science_config_to_dict,
 )
 from .corpus import SQLiteCorpus
 from .data import load_prepared_dataset
@@ -36,7 +40,7 @@ from .projection import projection_from_config
 from .report import build_report, render_report_markdown
 from .roles import PromptRegistry
 from .sampler import ClientPool, Sampler
-from .judge import LLMJudgeScorer
+from .judge import LLMJudgeScorer, _resolve_judge_settings
 from .scorer import GoldRecord
 from .storage import Storage
 from .tokenizer import build_tokenizer
@@ -65,11 +69,23 @@ def _model_versions(config: LabelingConfig) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for role in ROLES:
         mc = config.model_for(role)
+        max_tokens = mc.max_tokens
+        temperature = config.temperature_for(role)
+        if role == "judge":
+            # Record the effective judge decoding, not the inherited
+            # orchestrator config: the judge always defaults to 64 tokens at
+            # temperature 0 unless models.judge explicitly overrides them.
+            _judge_model, max_tokens, temperature, _explicit = _resolve_judge_settings(
+                config
+            )
         out[role] = {
             "provider": mc.provider,
             "model": mc.model,
             "base_url": mc.base_url,
-            "max_tokens": mc.max_tokens,
+            "base_urls": mc.base_urls,
+            "endpoint": mc.endpoint,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
             "top_p": mc.top_p,
             "input_usd_per_mtok": mc.input_usd_per_mtok,
             "output_usd_per_mtok": mc.output_usd_per_mtok,
@@ -108,12 +124,20 @@ def compute_run_manifest(
         roots_train=int(split_manifest["train_count"]),
         roots_eval=int(split_manifest["eval_count"]),
     )
+    science = science_config_to_dict(config)
+    runtime = runtime_config_to_dict(config)
+    science_digest = compute_config_hash(config)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "run_id": run_id,
         "created_at": utc_now(),
         "config": config_to_dict(config),
-        "config_hash": compute_config_hash(config),
+        "science_config": science,
+        "runtime_config": runtime,
+        "config_hash": science_digest,
+        "science_hash": science_digest,
+        "runtime_hash": runtime_hash(config),
+        "shard_count": int(config.run.shard_count),
         "seed": int(config.run.seed),
         "model_versions": _model_versions(config),
         "prompt_versions": prompts.versions(),
@@ -126,9 +150,18 @@ def compute_run_manifest(
     }
 
 
+def _existing_shard_count(manifest: dict[str, Any]) -> Any:
+    if "shard_count" in manifest:
+        return manifest.get("shard_count")
+    return (manifest.get("config") or {}).get("run", {}).get("shard_count")
+
+
 def _assert_manifest_compatible(existing: dict[str, Any], candidate: dict[str, Any]) -> None:
+    old_science = existing.get("science_hash") or existing.get("config_hash")
+    old_split = existing.get("split_manifest") or {}
+    new_split = candidate.get("split_manifest") or {}
     checks = [
-        ("config_hash", existing.get("config_hash"), candidate.get("config_hash")),
+        ("config_hash", old_science, candidate.get("science_hash")),
         ("seed", existing.get("seed"), candidate.get("seed")),
         ("prompt_versions", existing.get("prompt_versions"), candidate.get("prompt_versions")),
         ("scorer_version", existing.get("scorer_version"), candidate.get("scorer_version")),
@@ -144,14 +177,29 @@ def _assert_manifest_compatible(existing: dict[str, Any], candidate: dict[str, A
             candidate.get("mock_options") or {},
         ),
         (
+            "shard_count",
+            _existing_shard_count(existing),
+            candidate.get("shard_count"),
+        ),
+        (
             "split.train_hash",
-            (existing.get("split_manifest") or {}).get("train_hash"),
-            (candidate.get("split_manifest") or {}).get("train_hash"),
+            old_split.get("train_hash"),
+            new_split.get("train_hash"),
         ),
         (
             "split.eval_hash",
-            (existing.get("split_manifest") or {}).get("eval_hash"),
-            (candidate.get("split_manifest") or {}).get("eval_hash"),
+            old_split.get("eval_hash"),
+            new_split.get("eval_hash"),
+        ),
+        (
+            "split.roots_total",
+            old_split.get("roots_total"),
+            new_split.get("roots_total"),
+        ),
+        (
+            "split.eval_fraction",
+            old_split.get("eval_fraction"),
+            new_split.get("eval_fraction"),
         ),
     ]
     mismatches = [name for name, old, new in checks if old != new]
@@ -264,12 +312,35 @@ def run_pipeline(
         raise ProjectionGateError(projection)
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    storage = Storage(db_path)
+    storage = Storage(db_path, busy_timeout=config.storage.busy_timeout)
     try:
         existing_manifest = storage.get_meta("run_manifest")
         if existing_manifest is not None:
             _assert_manifest_compatible(existing_manifest, candidate_manifest)
             manifest = existing_manifest
+            old_runtime_hash = existing_manifest.get("runtime_hash")
+            new_runtime_hash = candidate_manifest["runtime_hash"]
+            if old_runtime_hash != new_runtime_hash:
+                changed = runtime_config_diff(
+                    existing_manifest.get("runtime_config") or {},
+                    candidate_manifest.get("runtime_config") or {},
+                )
+                storage.log_event(
+                    "runtime_config_changed",
+                    payload={
+                        "old_runtime_hash": old_runtime_hash,
+                        "new_runtime_hash": new_runtime_hash,
+                        "changed": changed,
+                    },
+                )
+                manifest = {
+                    **existing_manifest,
+                    "config": candidate_manifest["config"],
+                    "runtime_config": candidate_manifest["runtime_config"],
+                    "runtime_hash": new_runtime_hash,
+                    "model_versions": candidate_manifest["model_versions"],
+                }
+                storage.set_meta("run_manifest", manifest)
             # Keep the original projection but make sure split/config were not mutated.
             storage.set_meta("projection", projection)
         else:

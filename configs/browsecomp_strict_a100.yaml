@@ -1,5 +1,8 @@
-# Official BrowseComp-Plus strict labeling on one A100 host serving a 70B-class
-# model through vLLM (OpenAI-compatible API).  830 roots frozen 80/20:
+# Official BrowseComp-Plus strict labeling on one 8 x A100 80GB host serving
+# the chosen model through a vLLM OpenAI-compatible endpoint pool.
+# Set MODEL_ID (and SCREENING_MODEL_ID if the cascade is enabled) and
+# VLLM_BASE_URLS, or pass a deploy overlay such as
+# configs/deploy/a100_8gpu.yaml.  830 roots frozen 80/20:
 # 664 train / 166 eval.  Feasible route for target 10,000 pairs at B=1200:
 #   D_max=6, M_max=3 (tree budget-clipped at 13 expanded nodes), M_eff=1.5
 #   -> 12,948 pairs, 4,980 traces, 776,880 solver samples (<= 800,000 cap).
@@ -45,56 +48,40 @@ dedup:
   near_dup_shingle_size: 3
 
 models:
-  orchestrator:
+  default:
     provider: openai
-    model: Qwen/Qwen2.5-72B-Instruct
-    base_url: http://127.0.0.1:8000/v1
-    api_key_env: VLLM_API_KEY
-    max_tokens: 512
-    timeout: 180.0
-    max_retries: 4
-    top_p: 1.0
-    response_format_json: true
-    input_usd_per_mtok: 0.10
-    output_usd_per_mtok: 0.32
-  subagent:
-    provider: openai
-    model: Qwen/Qwen2.5-72B-Instruct
-    base_url: http://127.0.0.1:8000/v1
+    model: "${MODEL_ID:-replace-with-orchestrator-model}"
     api_key_env: VLLM_API_KEY
     max_tokens: 1024
-    timeout: 240.0
-    max_retries: 4
-    top_p: 1.0
-    response_format_json: true
-    input_usd_per_mtok: 0.10
-    output_usd_per_mtok: 0.32
-  solver:
-    provider: openai
-    model: Qwen/Qwen2.5-72B-Instruct
-    base_url: http://127.0.0.1:8000/v1
-    api_key_env: VLLM_API_KEY
-    max_tokens: 768
     timeout: 180.0
     max_retries: 4
     top_p: 1.0
     response_format_json: true
     input_usd_per_mtok: 0.10
     output_usd_per_mtok: 0.32
+  orchestrator:
+    max_tokens: 512
+  subagent:
+    max_tokens: 1024
+    timeout: 240.0
+  solver:
+    max_tokens: 768
   screening:
-    provider: openai
-    model: Qwen/Qwen2.5-7B-Instruct
-    base_url: http://127.0.0.1:8000/v1
-    api_key_env: VLLM_API_KEY
+    model: "${SCREENING_MODEL_ID:-replace-with-screening-model}"
     max_tokens: 512
     timeout: 120.0
-    max_retries: 4
-    top_p: 1.0
-    response_format_json: true
     input_usd_per_mtok: 0.02
     output_usd_per_mtok: 0.05
+  judge:
+    max_tokens: 64
+    temperature: 0.0
 
 llm:
+  endpoints:
+    local:
+      base_urls: "${VLLM_BASE_URLS:-http://127.0.0.1:8000/v1}"
+      api_key_env: VLLM_API_KEY
+  default_endpoint: local
   max_concurrency: 128
   role_concurrency:
     orchestrator: 64
@@ -109,7 +96,7 @@ llm:
 
 tokenizer:
   kind: hf
-  model_id: Qwen/Qwen2.5-72B-Instruct
+  model_id: "${MODEL_ID:-replace-with-orchestrator-model}"
   revision: null
   local_files_only: false
   trust_remote_code: false

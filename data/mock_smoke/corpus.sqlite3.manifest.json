@@ -1,0 +1,12 @@
+{
+  "built_at": "2026-12-25T23:13:46+00:00",
+  "corpus_version": "23a102e524c39e3a",
+  "db_path": "/Users/exogenous/Desktop/MultiAgents/multiagent-research/data/mock_smoke/corpus.sqlite3",
+  "documents": 5,
+  "schema_version": 1,
+  "size_bytes": 36864,
+  "source": {
+    "provider": "mock",
+    "roots": 5
+  }
+}

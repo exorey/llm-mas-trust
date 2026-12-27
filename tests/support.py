@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import copy
+import json
 import sys
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -183,3 +188,170 @@ def run_small(
         do_report=do_report,
     )
     return SmallRun(result=result, config=config, run_dir=run_dir, data_dir=data_dir)
+
+
+class MockOpenAIServer:
+    """Tiny local HTTP server implementing GET /v1/models and POST /v1/chat/completions.
+
+    Used to test endpoint pooling, failover, concurrency limits and the
+    check-endpoints preflight without touching external networks.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "test-model",
+        content: str = '{"answer":"ok"}',
+        fail_first: int = 0,
+        fail_status: int = 500,
+        chat_status: int = 200,
+        models_status: int = 200,
+        delay: float = 0.0,
+    ):
+        self.model = model
+        self.content = content
+        self.fail_first = int(fail_first)
+        self.fail_status = int(fail_status)
+        self.chat_status = int(chat_status)
+        self.models_status = int(models_status)
+        self.delay = float(delay)
+        self.lock = threading.Lock()
+        self.chat_requests: list[dict[str, Any]] = []
+        self.models_requests = 0
+        self.failed = 0
+        self.active = 0
+        self.max_active = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}/v1"
+
+    def __enter__(self) -> "MockOpenAIServer":
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return None
+
+            def _send_json(self, status: int, payload: Any) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.rstrip("/").endswith("/models"):
+                    with outer.lock:
+                        outer.models_requests += 1
+                    if outer.models_status != 200:
+                        self._send_json(
+                            outer.models_status,
+                            {"error": {"message": "models unavailable", "type": "server_error"}},
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": outer.model,
+                                    "object": "model",
+                                    "created": 0,
+                                    "owned_by": "mock",
+                                }
+                            ],
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": {"message": "not found"}})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self.path.rstrip("/").endswith("/chat/completions"):
+                    self._send_json(404, {"error": {"message": "not found"}})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    request = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    request = {}
+                with outer.lock:
+                    outer.chat_requests.append(
+                        {
+                            "body": request,
+                            "authorization": self.headers.get("Authorization"),
+                        }
+                    )
+                    outer.active += 1
+                    outer.max_active = max(outer.max_active, outer.active)
+                    should_fail = outer.failed < outer.fail_first
+                    if should_fail:
+                        outer.failed += 1
+                try:
+                    if outer.delay > 0:
+                        time.sleep(outer.delay)
+                    if should_fail:
+                        self._send_json(
+                            outer.fail_status,
+                            {"error": {"message": "injected failure", "type": "server_error"}},
+                        )
+                        return
+                    if outer.chat_status != 200:
+                        self._send_json(
+                            outer.chat_status,
+                            {"error": {"message": "chat unavailable", "type": "server_error"}},
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "id": "chatcmpl-mock",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": request.get("model") or outer.model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": outer.content},
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 6,
+                                "completion_tokens": 3,
+                                "total_tokens": 9,
+                            },
+                        },
+                    )
+                finally:
+                    with outer.lock:
+                        outer.active -= 1
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self._server = None
+        self._thread = None
+
+
+@contextmanager
+def mock_openai_server(**kwargs: Any):
+    with MockOpenAIServer(**kwargs) as server:
+        yield server

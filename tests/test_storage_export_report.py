@@ -371,7 +371,9 @@ def test_export_manifest_pair_trace_tree_invariants(tmp_path):
         assert set(tree["pair_ids"]) <= pair_ids
         assert set(tree["sft_traces"]) <= trace_ids
         assert tree["stats"]["nodes_expanded"] == 3
-        assert tree["stats"]["solver_samples_used"] == 270
+        # Root: K*(N+1) = 90.  Two depth-2 children inherit baseline n_pre from
+        # their parent candidate's n_post, so each costs K*N = 80 new samples.
+        assert tree["stats"]["solver_samples_used"] == 90 + 2 * 80
         assert tree["stats"]["branches_pruned"] == 0
         assert tree["stats"]["nodes_total"] == 7
 
@@ -401,9 +403,11 @@ def test_report_contract_and_markdown(tmp_path):
     assert report["target"]["met"] is True
     assert report["target"]["target_pairs"] == 1
     assert report["db_train_pairs"] == 24
-    # Samples: exactly K*(N+1)=90 per expanded node, 12 expanded nodes.
-    assert report["samples"]["solver_samples_used"] == 1080
-    assert report["samples"]["solver_samples_nodes_sum"] == 1080
+    # Samples: root = K*(N+1) = 90; every non-root expanded node inherits its
+    # baseline from the parent candidate's n_post and costs only K*N = 80.
+    # 4 roots * 90 + 8 children * 80 = 1000 new solver samples, all live.
+    assert report["samples"]["solver_samples_used"] == 1000
+    assert report["samples"]["solver_samples_nodes_sum"] == 1000
     assert report["samples"]["solver_samples_pending"] == 0
     assert report["samples"]["screening_samples_used"] == 0
     assert report["nodes"]["expanded"] == 12
@@ -429,12 +433,12 @@ def test_report_contract_and_markdown(tmp_path):
     assert by_depth["3"]["pass_rate"] is None
     assert by_depth["3"]["stop_reasons"] == {"max_depth": 16}
     # Cost/communication separation and split invariants.
-    # Logical solver samples = 1080; 80 of them reuse the parent candidate's
-    # post-state solver cache on the child baseline (100 live solver calls
-    # saved), so the live-call counter is 1000 while samples_used stays 1080.
+    # Child baselines are inherited from the parent candidate's n_post without
+    # any solver/judge call: solver_samples_used == live solver calls == 1000,
+    # and no cache lookup is needed for an inherited baseline.
     assert report["labeling_cost"]["solver_calls"] == 1000
-    assert report["samples"]["solver_samples_used"] == 1080
-    assert report["cache"]["node_cache_hits"] == 80  # solver post-state reused by child baseline
+    assert report["samples"]["solver_samples_used"] == 1000
+    assert report["cache"]["node_cache_hits"] == 0
     # Live calls: 1000 solver + 96 orchestrator + 96 subagent, plus 8 judge
     # verdicts (2 distinct answers per root: gold and INCORRECT).
     assert report["cache"]["node_live_calls"] == 1000 + 96 + 96 + 8
@@ -525,6 +529,11 @@ def test_node_records_contain_required_fields_and_stats(tmp_path):
             expected_pre = 5 if depth == 1 else 7
             expected_post = 7 if depth == 1 else 8
             assert baseline["n_pre"] == expected_pre
+            assert stats["solver_samples_used"] == (90 if depth == 1 else 80)
+            assert stats["baseline_inherited"] is (depth > 1)
+            assert stats["baseline_source"] == (
+                "sampled_root" if depth == 1 else "inherited_parent_post"
+            )
             p_pre = (expected_pre + 0.5) / 11.0
             p_post = (expected_post + 0.5) / 11.0
             assert baseline["p_pre"] == pytest.approx(p_pre)

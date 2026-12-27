@@ -62,7 +62,14 @@ class ConditionedCorpus:
         }
 
     # ------------------------------------------------------------------ tools
-    def search(self, query: str, top_k: int = 5) -> list[SearchHit]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        *,
+        snippet_tokens: int = 28,
+        max_search_terms: int = 24,
+    ) -> list[SearchHit]:
         self.searches += 1
         kind = self.condition_kind
         requested = max(1, min(int(top_k), self.top_k))
@@ -84,7 +91,12 @@ class ConditionedCorpus:
                 )
             return self._observe(hits, count_gold=True)
         if kind == "shuffled":
-            hits = self.base.search(self.shuffled_query, top_k=requested)
+            hits = self.base.search(
+                self.shuffled_query,
+                top_k=requested,
+                snippet_tokens=snippet_tokens,
+                max_search_terms=max_search_terms,
+            )
             renumbered = [
                 SearchHit(rank=i + 1, docid=h.docid, score=h.score, snippet=h.snippet)
                 for i, h in enumerate(hits[:requested])
@@ -92,7 +104,12 @@ class ConditionedCorpus:
             # Evidence from another root must never count as this root's gold.
             return self._observe(renumbered, count_gold=False)
         if kind == "distractors_only":
-            raw = self.base.search(query, top_k=requested + len(self.gold_docids))
+            raw = self.base.search(
+                query,
+                top_k=requested + len(self.gold_docids),
+                snippet_tokens=snippet_tokens,
+                max_search_terms=max_search_terms,
+            )
             filtered = [h for h in raw if h.docid not in self.gold_docids]
             hits = [
                 SearchHit(rank=i + 1, docid=h.docid, score=h.score, snippet=h.snippet)
@@ -100,10 +117,22 @@ class ConditionedCorpus:
             ]
             return self._observe(hits, count_gold=False)
         # full
-        hits = self.base.search(query, top_k=requested)
+        hits = self.base.search(
+            query,
+            top_k=requested,
+            snippet_tokens=snippet_tokens,
+            max_search_terms=max_search_terms,
+        )
         return self._observe(hits, count_gold=True)
 
-    def read(self, docid: str, offset: int = 0, limit: int = 2400) -> ReadResult:
+    def read(
+        self,
+        docid: str,
+        offset: int = 0,
+        limit: int = 2400,
+        *,
+        zero_offset_tail_chars: int = 0,
+    ) -> ReadResult:
         self.reads += 1
         kind = self.condition_kind
         if kind == "empty":
@@ -112,7 +141,12 @@ class ConditionedCorpus:
             return ReadResult(False, docid, offset, limit, 0, "")
         if kind in {"distractors_only", "shuffled"} and docid in self.gold_docids:
             return ReadResult(False, docid, offset, limit, 0, "")
-        result = self.base.read(docid, offset=offset, limit=limit)
+        result = self.base.read(
+            docid,
+            offset=offset,
+            limit=limit,
+            zero_offset_tail_chars=zero_offset_tail_chars,
+        )
         if result.found:
             self.has_evidence = True
             self.seen_docs.add(docid)

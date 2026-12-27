@@ -1,68 +1,39 @@
 #!/usr/bin/env bash
-# Serve the 70B-class base model (or an SFT checkpoint merged to full weights)
-# with vLLM's OpenAI-compatible API on NVIDIA A100 80GB.
+# Backwards-compatible single-replica wrapper around serve_vllm_pool.sh.
 #
-# Defaults target 2 x A100 80GB (TP=2, bf16) for Qwen2.5-72B-Instruct.
-# For 1 x A100 80GB use an AWQ checkpoint, e.g.:
-#   MODEL=Qwen/Qwen2.5-72B-Instruct-AWQ TENSOR_PARALLEL_SIZE=1 \
-#     GPU_MEMORY_UTILIZATION=0.90 DTYPE=float16 scripts/serve_vllm_a100.sh
+# Usage (MODEL is required; TP defaults to 2, port 8000, one server):
+#   MODEL=/path/to/checkpoint scripts/serve_vllm_a100.sh
+# Environment overrides still work: MODEL, TENSOR_PARALLEL_SIZE (or TP_SIZE),
+# PORT (or BASE_PORT), SERVED_MODEL_NAME, MAX_MODEL_LEN, GPU_MEMORY_UTILIZATION,
+# MAX_NUM_SEQS, DTYPE, VLLM_API_KEY, ENABLE_PREFIX_CACHING, EXTRA_ARGS,
+# CUDA_VISIBLE_DEVICES.
 #
-# Prefix caching is enabled so the shared task prompt + growing dialogue +
-# K solver samples hit the KV cache.  The labeling client also talks to any
-# hosted OpenAI-compatible endpoint (set base_url/api_key_env in the config).
-#
-# Serving several checkpoints (base, sft-orchestrator, sft-subagent, joint):
-# run one server per checkpoint on different ports (8002, 8003, ...) and point
-# each method/role base_url at it, or pass --served-model-name aliases with
-# --enable-lora --lora-modules name=/path/to/adapter (uncomment below).
+# For multiple replicas on an 8xA100 host, call the pool script directly:
+#   MODEL=/path/to/model TP_SIZE=2 scripts/serve_vllm_pool.sh
 set -euo pipefail
 
-MODEL="${MODEL:-Qwen/Qwen2.5-72B-Instruct}"
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-$MODEL}"
-TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-2}"
-PIPELINE_PARALLEL_SIZE="${PIPELINE_PARALLEL_SIZE:-1}"
-HOST="${HOST:-127.0.0.1}"
-PORT="${PORT:-8000}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.92}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
-DTYPE="${DTYPE:-bfloat16}"
-VLLM_API_KEY="${VLLM_API_KEY:-EMPTY}"
-ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
-EXTRA_ARGS="${EXTRA_ARGS:-}"
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-if ! command -v vllm >/dev/null 2>&1; then
-  echo "vllm CLI not found. Install on the A100 host with: pip install 'vllm>=0.6'" >&2
-  exit 127
+MODEL="${MODEL:-}"
+if [ -z "$MODEL" ]; then
+  echo "serve_vllm_a100.sh: error: MODEL is required" >&2
+  exit 64
+fi
+TP_SIZE="${TP_SIZE:-${TENSOR_PARALLEL_SIZE:-2}}"
+BASE_PORT="${BASE_PORT:-${PORT:-8000}}"
+
+# Map the old single-server GPU visibility to an explicit GPU id list (first
+# TP_SIZE visible GPUs for the single replica).
+if [ -z "${GPU_IDS:-}" ] && [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+  GPU_IDS=$(printf '%s' "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | head -n "$TP_SIZE" | paste -sd, -)
+  unset CUDA_VISIBLE_DEVICES
+fi
+NUM_GPUS="${NUM_GPUS:-$TP_SIZE}"
+REPLICAS="${REPLICAS:-1}"
+
+export MODEL TP_SIZE BASE_PORT NUM_GPUS REPLICAS
+if [ -n "${GPU_IDS:-}" ]; then
+  export GPU_IDS
 fi
 
-ARGS=(
-  --model "$MODEL"
-  --served-model-name "$SERVED_MODEL_NAME"
-  --host "$HOST"
-  --port "$PORT"
-  --tensor-parallel-size "$TENSOR_PARALLEL_SIZE"
-  --pipeline-parallel-size "$PIPELINE_PARALLEL_SIZE"
-  --dtype "$DTYPE"
-  --max-model-len "$MAX_MODEL_LEN"
-  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
-  --max-num-seqs "$MAX_NUM_SEQS"
-  --api-key "$VLLM_API_KEY"
-)
-if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
-  ARGS+=(--enable-prefix-caching)
-fi
-# Optional LoRA adapters (uncomment to serve adapters on one base server):
-# ARGS+=(--enable-lora --max-lora-rank 64 \
-#   --lora-modules sft-orchestrator=/models/sft/orchestrator \
-#                  sft-subagent=/models/sft/subagent \
-#                  sft-joint-no-ig=/models/sft/joint_no_ig \
-#                  sft-joint-ig=/models/sft/joint_ig)
-
-echo "Launching vLLM: vllm serve ${ARGS[*]} ${EXTRA_ARGS}" >&2
-if [ -n "$CUDA_VISIBLE_DEVICES" ]; then
-  export CUDA_VISIBLE_DEVICES
-fi
-# shellcheck disable=SC2086
-exec vllm serve "${ARGS[@]}" $EXTRA_ARGS
+exec "$SCRIPT_DIR/serve_vllm_pool.sh" "$@"

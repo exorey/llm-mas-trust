@@ -267,7 +267,7 @@ def test_depth_schedule_cap_indexes_from_root_depth_one():
     assert depth_schedule_cap(depth=2, schedule=[5], m_max=3) == 3
 
 
-def test_budget_aware_m_cap_accounts_for_future_rounds_and_screening():
+def test_budget_aware_m_cap_accounts_for_future_inherited_rounds():
     # depth 2 of D=3: selected children are leaves -> no future round needed.
     assert (
         budget_aware_m_cap(
@@ -275,7 +275,8 @@ def test_budget_aware_m_cap_accounts_for_future_rounds_and_screening():
         )
         == 3
     )
-    # depth 1 of D=3: each child needs one future round (unit 90).
+    # depth 1 of D=3: each child needs one future round; the child inherits its
+    # baseline from the parent candidate's n_post, so the unit is K*N = 80.
     assert (
         budget_aware_m_cap(
             depth=1, d_max=3, remaining_after_round=270, k=10, n_candidates=8, m_max=3
@@ -294,23 +295,22 @@ def test_budget_aware_m_cap_accounts_for_future_rounds_and_screening():
         )
         == 1  # never less than 1; exact node reservation still prevents overspend
     )
-    # depth 1 of D=4: each child needs two future rounds (2 * 90 = 180).
+    # depth 1 of D=4: each child needs two future rounds (2 * 80 = 160).
     assert (
         budget_aware_m_cap(
             depth=1, d_max=4, remaining_after_round=360, k=10, n_candidates=8, m_max=3
         )
         == 2
     )
-    # Screening adds K per future node -> unit 100.
+    # In particular future rounds cost K*N, not K*(N+1): 160 covers 2 children.
     assert (
         budget_aware_m_cap(
             depth=1,
             d_max=3,
-            remaining_after_round=250,
+            remaining_after_round=160,
             k=10,
             n_candidates=8,
             m_max=3,
-            screening_k=10,
         )
         == 2
     )

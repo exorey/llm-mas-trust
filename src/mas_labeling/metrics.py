@@ -193,19 +193,20 @@ def budget_aware_m_cap(
     n_candidates: int,
     m_max: int,
     m_depth_schedule: Sequence[int] | None = None,
-    screening_k: int = 0,
 ) -> int:
     """Reduce width when the remaining sample budget cannot cover a chain.
 
     At depth d_max - 1 the selected children are leaves, so no future round is
     required.  Higher up, each child needs at least one full round at every
-    expanded depth down to d_max - 1 to guarantee depth.  The cap is a planning
+    expanded depth down to d_max - 1 to guarantee depth.  A future round is
+    always at a non-root node, whose s_pre is its parent candidate's s_post:
+    the baseline is inherited (no K baseline resampling, no screening), so one
+    future round costs only K*N new solver samples.  The cap is a planning
     guardrail; actual traversal is still strictly governed by the node-level
-    reservation check.  `screening_k` adds the optional cheap-screening calls
-    per future node so a screening cascade cannot over-commit B.
+    reservation check.
     """
     cap = depth_schedule_cap(depth=depth, schedule=m_depth_schedule, m_max=m_max)
-    unit = k * (n_candidates + 1) + max(0, int(screening_k))
+    unit = k * n_candidates
     future_rounds_per_child = d_max - (depth + 1)
     if future_rounds_per_child <= 0:
         return cap

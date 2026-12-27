@@ -1,0 +1,5 @@
+{"corpus_id": "default", "lineage": [], "origin_root_id": "mock-00000", "provider": "mock", "query": "What is the verified mock identifier number 0?", "root_uid": "mock-00000", "split": "train"}
+{"corpus_id": "default", "lineage": [], "origin_root_id": "mock-00001", "provider": "mock", "query": "What is the verified mock identifier number 1?", "root_uid": "mock-00001", "split": "train"}
+{"corpus_id": "default", "lineage": [], "origin_root_id": "mock-00002", "provider": "mock", "query": "What is the verified mock identifier number 2?", "root_uid": "mock-00002", "split": "train"}
+{"corpus_id": "default", "lineage": [], "origin_root_id": "mock-00003", "provider": "mock", "query": "What is the verified mock identifier number 3?", "root_uid": "mock-00003", "split": "eval"}
+{"corpus_id": "default", "lineage": [], "origin_root_id": "mock-00004", "provider": "mock", "query": "What is the verified mock identifier number 4?", "root_uid": "mock-00004", "split": "train"}

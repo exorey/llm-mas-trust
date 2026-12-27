@@ -6,8 +6,8 @@ The gold answers appear only inside the judge request messages; no solver
 prompt, export, cache key or record ever contains them.
 
 The verdict for a given (root_uid, gold_digest, answer, model,
-temperature, prompt_version) is computed once and cached in memory, so a
-killed run resumes without repeated live judge calls.
+temperature, max_tokens, prompt_version) is computed once and cached in
+memory, so a killed run resumes without repeated live judge calls.
 """
 from __future__ import annotations
 
@@ -22,6 +22,35 @@ JUDGE_PROMPT_VERSION = "judge_v1"
 JUDGE_MAX_TOKENS = 64
 JUDGE_TEMPERATURE = 0.0
 JUDGE_SCORER_VERSION = "llm-judge-v1"
+
+
+def _resolve_judge_settings(config: Any | None) -> tuple[str, int, float, bool]:
+    """Return (model, max_tokens, temperature, explicit_judge_config)."""
+    if config is None:
+        return "mock-70b", JUDGE_MAX_TOKENS, JUDGE_TEMPERATURE, False
+    model_for = getattr(config, "model_for", None)
+    if callable(model_for):
+        model_cfg = model_for("judge")
+    else:
+        # Eval-style config (EvalConfig): resolve through models.for_role.
+        models_cfg = getattr(config, "models", None)
+        if models_cfg is None or not callable(getattr(models_cfg, "for_role", None)):
+            raise TypeError("unsupported config for judge model resolution")
+        model_cfg = models_cfg.for_role("judge")
+    models_cfg = getattr(config, "models", None)
+    explicit_judge = bool(
+        models_cfg is not None and getattr(models_cfg, "judge", None) is not None
+    )
+    if explicit_judge:
+        max_tokens = int(model_cfg.max_tokens)
+        temp_value = getattr(model_cfg, "temperature", None)
+        temperature = JUDGE_TEMPERATURE if temp_value is None else float(temp_value)
+    else:
+        # Same model as orchestrator/subagent, but deterministic judge decoding
+        # defaults (64 tokens, temperature 0) unless models.judge is explicit.
+        max_tokens = JUDGE_MAX_TOKENS
+        temperature = JUDGE_TEMPERATURE
+    return model_cfg.model, max_tokens, temperature, explicit_judge
 
 # Maximum JSON parse/validation attempts for the caller-backed (eval) path.
 _JUDGE_CALL_ATTEMPTS = 3
@@ -53,24 +82,14 @@ class LLMJudgeScorer:
         self._gold_hashes = {
             uid: sha256_json(list(rec.answers)) for uid, rec in self._gold.items()
         }
-        self._verdicts: dict[tuple[str, str, str, str, float, str], bool] = {}
+        self._verdicts: dict[tuple[str, str, str, str, float, int, str], bool] = {}
         self._queries = dict(query_by_root or {})
         self._sampler = sampler
         self._caller = caller
         self._prompts = prompts if prompts is not None else PromptRegistry.load_default()
-        if config is not None:
-            model_for = getattr(config, "model_for", None)
-            if callable(model_for):
-                model_cfg = model_for("judge")
-            else:
-                # Eval-style config (EvalConfig): resolve through models.for_role.
-                models_cfg = getattr(config, "models", None)
-                if models_cfg is None or not callable(getattr(models_cfg, "for_role", None)):
-                    raise TypeError("unsupported config for judge model resolution")
-                model_cfg = models_cfg.for_role("judge")
-            self._model = model_cfg.model
-        else:
-            self._model = "mock-70b"
+        self._model, self._max_tokens, self._temperature, self._explicit_judge = (
+            _resolve_judge_settings(config)
+        )
 
     # ------------------------------------------------------------------ api
     async def score_async(
@@ -91,8 +110,16 @@ class LLMJudgeScorer:
         if query is None:
             query = self._queries.get(root_uid, "")
         # Dedicated judge cache key: (root_uid, gold_digest, answer, model,
-        # temperature, prompt_version).
-        key = (root_uid, gold_digest, answer_text, self._model, JUDGE_TEMPERATURE, JUDGE_PROMPT_VERSION)
+        # temperature, max_tokens, prompt_version).
+        key = (
+            root_uid,
+            gold_digest,
+            answer_text,
+            self._model,
+            self._temperature,
+            self._max_tokens,
+            JUDGE_PROMPT_VERSION,
+        )
         cached = self._verdicts.get(key)
         if cached is not None:
             return ScoreResult(int(cached), bool(cached), False, self.version)
@@ -107,8 +134,8 @@ class LLMJudgeScorer:
             role="judge",
             messages=messages,
             model=self._model,
-            temperature=JUDGE_TEMPERATURE,
-            max_tokens=JUDGE_MAX_TOKENS,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
             sample_slot="judge",
             sample_idx=0,
             prompt_version=JUDGE_PROMPT_VERSION,

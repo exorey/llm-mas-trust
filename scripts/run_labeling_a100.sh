@@ -1,26 +1,49 @@
 #!/usr/bin/env bash
-# Run (or resume) strict dialog-trace labeling against the vLLM OpenAI server.
+# Run (or resume) strict dialog-trace labeling against the vLLM OpenAI server(s).
 #
 # Prerequisites:
-#   1. scripts/serve_vllm_a100.sh is serving on 127.0.0.1:8000 (or edit base_url
-#      in the config).
+#   1. scripts/serve_vllm_pool.sh is serving all replicas (or a single server
+#      via scripts/serve_vllm_a100.sh) and VLLM_BASE_URLS matches the config.
 #   2. data/browsecomp/{roots,gold}.jsonl + corpus.sqlite3 are prepared.
-#   3. `mas_labeling project --config ... --data-dir data/browsecomp` PASSes.
+#   3. `mas_labeling check-endpoints --config ... [--deploy ...]` passes and
+#      `mas_labeling project --config ... --data-dir data/browsecomp` PASSes.
 #
-# Resume is the default: re-running the same command reuses cached LLM calls,
-# completed nodes, and releases dead-worker leases.  Use FRESH=1 to restart.
-# Horizontal workers on one host: pass SHARDS="0" / "1" in separate shells.
+# Environment:
+#   CONFIG   scientific config (default configs/browsecomp_strict_a100.yaml)
+#   DEPLOY   optional deploy overlay (e.g. configs/deploy/a100_8gpu.yaml)
+#   RUN_DIR, DATA_DIR, SHARDS, MAX_ROOTS, FRESH=1, MODEL_ID, VLLM_BASE_URLS
+#   VLLM_API_KEY (defaults to EMPTY for local vLLM)
+#
+# Resume is the default.  Changing runtime settings (endpoints, workers,
+# concurrency, rate limits, timeouts, caps, storage.busy_timeout) is allowed
+# and logged as a `runtime_config_changed` event; changing scientific settings
+# (sampling, tools semantics, model identity/decoding/prices, prompts, split)
+# is refused.  Use FRESH=1 to start over.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
+
 PY="${PYTHON:-.venv/bin/python}"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3)"
+fi
 CONFIG="${CONFIG:-configs/browsecomp_strict_a100.yaml}"
+DEPLOY="${DEPLOY:-}"
 RUN_DIR="${RUN_DIR:-runs/browsecomp-strict-10000}"
 DATA_DIR="${DATA_DIR:-data/browsecomp}"
 export PYTHONPATH="${PYTHONPATH:-src}"
 export VLLM_API_KEY="${VLLM_API_KEY:-EMPTY}"
 
 ARGS=(run --config "$CONFIG" --run-dir "$RUN_DIR" --data-dir "$DATA_DIR")
+if [ -n "$DEPLOY" ]; then
+  ARGS+=(--deploy "$DEPLOY")
+fi
 if [ -n "${SHARDS:-}" ]; then
   ARGS+=(--shards "$SHARDS")
 fi

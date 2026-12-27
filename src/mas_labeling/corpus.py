@@ -37,12 +37,18 @@ class ReadResult:
     total_chars: int
     text: str
     url: str | None = None
+    tail_chars: int = 0
 
 
-def _quote_terms(query: str) -> str:
+_TAIL_SEPARATOR = "\n…\n"
+
+
+def _quote_terms(query: str, max_terms: int = 24) -> str:
     terms = _TERM_RE.findall(query)
     # FTS5 OR semantics: recall matters more than precision for an initial lookup.
-    return " OR ".join('"' + t.replace('"', '""') + '"' for t in terms[:24])
+    return " OR ".join(
+        '"' + t.replace('"', '""') + '"' for t in terms[: max(1, int(max_terms))]
+    )
 
 
 class SQLiteCorpus:
@@ -54,42 +60,72 @@ class SQLiteCorpus:
         self._conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
 
-    def search(self, query: str, top_k: int = 5) -> list[SearchHit]:
-        fts_query = _quote_terms(query)
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        *,
+        snippet_tokens: int = 28,
+        max_search_terms: int = 24,
+    ) -> list[SearchHit]:
+        fts_query = _quote_terms(query, max_terms=max_search_terms)
         if not fts_query:
             return []
         rows = self._conn.execute(
             """
             SELECT f.docid AS docid,
                    bm25(docs_fts) AS score,
-                   snippet(docs_fts, 1, '', '', ' … ', 28) AS snippet
+                   snippet(docs_fts, 1, '', '', ' … ', ?) AS snippet
             FROM docs_fts AS f
             WHERE docs_fts MATCH ?
             ORDER BY bm25(docs_fts) ASC, f.docid ASC
             LIMIT ?
             """,
-            (fts_query, max(1, int(top_k))),
+            (max(1, int(snippet_tokens)), fts_query, max(1, int(top_k))),
         ).fetchall()
         return [
             SearchHit(rank=i + 1, docid=str(row["docid"]), score=float(row["score"]), snippet=str(row["snippet"]))
             for i, row in enumerate(rows)
         ]
 
-    def read(self, docid: str, offset: int = 0, limit: int = 2400) -> ReadResult:
+    def read(
+        self,
+        docid: str,
+        offset: int = 0,
+        limit: int = 2400,
+        *,
+        zero_offset_tail_chars: int = 0,
+    ) -> ReadResult:
         row = self._conn.execute("SELECT docid, text, url FROM docs WHERE docid = ?", (docid,)).fetchone()
         if row is None:
             return ReadResult(False, docid, offset, limit, 0, "")
         text = str(row["text"] or "")
         offset = max(0, int(offset))
         limit = max(1, int(limit))
+        total_chars = len(text)
+        body = text[offset : offset + limit]
+        used_tail = 0
+        requested_tail = int(zero_offset_tail_chars)
+        if (
+            requested_tail > 0
+            and offset == 0
+            and total_chars > limit
+            and limit > len(_TAIL_SEPARATOR) + 1
+        ):
+            tail = min(requested_tail, limit - len(_TAIL_SEPARATOR) - 1)
+            if tail > 0:
+                head_len = max(0, limit - len(_TAIL_SEPARATOR) - tail)
+                body = text[:head_len] + _TAIL_SEPARATOR + text[-tail:]
+                used_tail = tail
         return ReadResult(
             found=True,
             docid=docid,
             offset=offset,
             limit=limit,
-            total_chars=len(text),
-            text=text[offset : offset + limit],
+            total_chars=total_chars,
+            text=body,
             url=str(row["url"] or ""),
+            tail_chars=used_tail,
         )
 
     def close(self) -> None:
@@ -175,7 +211,29 @@ def build_corpus_db(corpus_jsonl: str | Path, db_path: str | Path, *, batch_size
 
 
 def _tool_params(config: ToolsConfig) -> tuple[int, int, int]:
-    return max(1, config.top_k), max(100, config.snippet_chars), max(100, config.read_chars)
+    return (
+        max(1, config.top_k),
+        max(1, config.snippet_chars),
+        max(config.min_read_chars, config.read_chars),
+    )
+
+
+def _flat_score_window(hits: list[SearchHit], config: ToolsConfig) -> bool:
+    """True when BM25 scores in the top window are nearly tied.
+
+    SQLite FTS5 returns negative BM25 scores (more negative = better).  We
+    compare the spread of the top `flat_score_window` hits relative to the best
+    magnitude; a relative spread <= `flat_score_epsilon` is "flat".
+    """
+    window = hits[: max(2, int(config.flat_score_window))]
+    if len(window) < 2:
+        return False
+    magnitudes = [abs(float(hit.score)) for hit in window]
+    best = max(magnitudes)
+    if best <= 0.0:
+        return False
+    spread = max(magnitudes) - min(magnitudes)
+    return (spread / best) <= float(config.flat_score_epsilon)
 
 
 def execute_tool(corpus: SQLiteCorpus | None, config: ToolsConfig, action: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -187,8 +245,22 @@ def execute_tool(corpus: SQLiteCorpus | None, config: ToolsConfig, action: str, 
         if not query:
             return {"ok": False, "error": "search query is empty"}
         requested_k = int(payload.get("top_k") or config.top_k)
-        top_k = max(1, min(requested_k, config.top_k))
-        hits = corpus.search(query, top_k=top_k)
+        top_k = max(1, min(requested_k, config.agent_max_top_k))
+        expanded = False
+        search_k = top_k
+        if config.flat_score_fanout:
+            search_k = max(top_k, config.effective_fanout_top_k)
+        hits = corpus.search(
+            query,
+            top_k=search_k,
+            snippet_tokens=config.snippet_tokens,
+            max_search_terms=config.max_search_terms,
+        )
+        if config.flat_score_fanout and search_k > top_k and _flat_score_window(hits, config):
+            hits = hits[:search_k]
+            expanded = len(hits) > top_k
+        else:
+            hits = hits[:top_k]
         results = []
         for hit in hits:
             results.append(
@@ -199,7 +271,16 @@ def execute_tool(corpus: SQLiteCorpus | None, config: ToolsConfig, action: str, 
                     "snippet": hit.snippet[: config.snippet_chars],
                 }
             )
-        return {"ok": True, "action": "search", "query": query, "top_k": top_k, "results": results}
+        observation: dict[str, Any] = {
+            "ok": True,
+            "action": "search",
+            "query": query,
+            "top_k": len(results) if expanded else top_k,
+            "results": results,
+        }
+        if expanded:
+            observation["fanout_expanded"] = True
+        return observation
     if action == "read":
         if corpus is None:
             return {"ok": False, "error": "read tool is disabled"}
@@ -208,11 +289,16 @@ def execute_tool(corpus: SQLiteCorpus | None, config: ToolsConfig, action: str, 
             return {"ok": False, "error": "read docid is empty"}
         offset = max(0, int(payload.get("offset") or 0))
         limit = int(payload.get("limit") or config.read_chars)
-        limit = max(100, min(limit, config.read_chars))
-        result = corpus.read(docid, offset=offset, limit=limit)
+        limit = max(config.min_read_chars, min(limit, config.read_chars))
+        result = corpus.read(
+            docid,
+            offset=offset,
+            limit=limit,
+            zero_offset_tail_chars=config.read_zero_offset_tail_chars,
+        )
         if not result.found:
             return {"ok": False, "error": f"document {docid!r} not found"}
-        return {
+        observation = {
             "ok": True,
             "action": "read",
             "docid": result.docid,
@@ -222,6 +308,9 @@ def execute_tool(corpus: SQLiteCorpus | None, config: ToolsConfig, action: str, 
             "text": result.text,
             "url": result.url,
         }
+        if result.tail_chars:
+            observation["tail_chars"] = result.tail_chars
+        return observation
     return {"ok": False, "error": f"unknown tool action {action!r}"}
 
 

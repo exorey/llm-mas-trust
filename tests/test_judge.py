@@ -1,8 +1,11 @@
 """LLM judge: prompt registry, judge messages, LLMJudgeScorer caching and validation."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
+from mas_labeling.config import LabelingConfig, config_to_dict
 from mas_labeling.judge import (
     JUDGE_PROMPT_VERSION,
     JUDGE_SCORER_VERSION,
@@ -12,6 +15,7 @@ from mas_labeling.judge import (
 from mas_labeling.llm import LLMRequest, LLMResponse, MockLLM
 from mas_labeling.roles import PromptRegistry, judge_messages
 from mas_labeling.scorer import GoldRecord
+from support import make_config
 
 
 class _RecordingCaller:
@@ -138,3 +142,68 @@ def test_mock_llm_judge_role_is_exact_match_equivalent():
 
 def test_judge_prompt_version_constant():
     assert JUDGE_PROMPT_VERSION == "judge_v1"
+
+
+def test_judge_settings_from_config_explicit_and_defaults():
+    gold = {"r1": GoldRecord("r1", ("Paris",))}
+    query_by_root = {"r1": "Which city?"}
+
+    # No explicit judge block: reuse the orchestrator model when configured,
+    # but keep deterministic judge decoding defaults (64 tokens, temp 0).
+    raw = config_to_dict(make_config(5))
+    raw["models"]["orchestrator"] = {
+        "provider": "mock",
+        "model": "orch-model",
+        "max_tokens": 512,
+        "temperature": 0.3,
+    }
+    cfg = LabelingConfig.model_validate(raw)
+    caller = _RecordingCaller({"Paris"})
+    scorer = LLMJudgeScorer(
+        gold=gold, query_by_root=query_by_root, caller=caller, config=cfg
+    )
+    asyncio.run(scorer.score_async("r1", "Paris"))
+    req = caller.requests[0]
+    assert req.model == "orch-model"
+    assert req.max_tokens == 64 and req.temperature == 0.0
+
+    # Explicit judge block: model/decoding come from it and enter the cache key.
+    raw = config_to_dict(make_config(5))
+    raw["models"]["judge"] = {
+        "provider": "mock",
+        "model": "judge-x",
+        "max_tokens": 128,
+        "temperature": 0.2,
+    }
+    cfg = LabelingConfig.model_validate(raw)
+    assert cfg.model_for("judge").model == "judge-x"
+    assert cfg.temperature_for("judge") == pytest.approx(0.2)
+    caller2 = _RecordingCaller({"Paris"})
+    scorer2 = LLMJudgeScorer(
+        gold=gold, query_by_root=query_by_root, caller=caller2, config=cfg
+    )
+    res = asyncio.run(scorer2.score_async("r1", "Paris"))
+    assert res.score == 1
+    req2 = caller2.requests[0]
+    assert req2.model == "judge-x"
+    assert req2.max_tokens == 128 and req2.temperature == pytest.approx(0.2)
+    key = next(iter(scorer2._verdicts))
+    assert key[0] == "r1" and key[2] == "Paris"
+    assert key[3] == "judge-x"
+    assert key[4] == pytest.approx(0.2)
+    assert key[5] == 128
+    assert key[6] == JUDGE_PROMPT_VERSION
+    # Same answer is served from the in-memory verdict cache (no second call).
+    again = asyncio.run(scorer2.score_async("r1", "Paris"))
+    assert again.score == 1 and len(caller2.requests) == 1
+
+    # Partial explicit judge block inherits provider/model from default while
+    # keeping the judge-specific defaults unless overridden.
+    raw = config_to_dict(make_config(5))
+    raw["models"]["judge"] = {"model": "judge-y"}
+    cfg = LabelingConfig.model_validate(raw)
+    judge_cfg = cfg.model_for("judge")
+    assert judge_cfg.model == "judge-y"
+    assert judge_cfg.provider == "mock"
+    assert judge_cfg.max_tokens == 64
+    assert judge_cfg.temperature == 0.0

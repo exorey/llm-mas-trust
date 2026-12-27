@@ -92,7 +92,15 @@ class EvalMockCorpus:
         # deliberately return no documents.
         return []
 
-    def search(self, query: str, top_k: int = 5) -> list[SearchHit]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        *,
+        snippet_tokens: int = 28,
+        max_search_terms: int = 24,
+    ) -> list[SearchHit]:
+        _ = (snippet_tokens, max_search_terms)
         order = self._select(query)[: max(1, int(top_k))]
         hits: list[SearchHit] = []
         for index, docid in enumerate(order):
@@ -109,7 +117,15 @@ class EvalMockCorpus:
             )
         return hits
 
-    def read(self, docid: str, offset: int = 0, limit: int = 2400) -> ReadResult:
+    def read(
+        self,
+        docid: str,
+        offset: int = 0,
+        limit: int = 2400,
+        *,
+        zero_offset_tail_chars: int = 0,
+    ) -> ReadResult:
+        _ = zero_offset_tail_chars
         doc = self.docs.get(str(docid))
         if doc is None:
             return ReadResult(False, str(docid), int(offset), int(limit), 0, "")

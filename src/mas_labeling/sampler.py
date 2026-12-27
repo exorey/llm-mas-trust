@@ -22,10 +22,12 @@ from typing import Any, Callable
 from .config import LabelingConfig, ModelConfig
 from .llm import (
     AsyncRateLimiter,
+    EndpointPool,
     LLMRequest,
     LLMResponse,
     MockLLM,
     build_client,
+    resolve_model_endpoints,
 )
 from .storage import Storage
 from .utils import parse_json_object
@@ -59,14 +61,32 @@ class ClientPool:
         )
         self._clients: dict[str, Any] = {}
         self._owns_client: dict[str, bool] = {}
+        self._pools: dict[tuple[Any, ...], EndpointPool] = {}
         for role in self.ROLES:
             model_cfg = config.model_for(role)
-            client = build_client(
-                model_cfg,
-                config.llm,
-                mock_llm=mock_llm,
-                rate_limiter=self.rate_limiter if model_cfg.provider != "mock" else None,
-            )
+            if model_cfg.provider == "mock":
+                client = build_client(
+                    model_cfg,
+                    config.llm,
+                    mock_llm=mock_llm,
+                    rate_limiter=None,
+                )
+            else:
+                endpoints = resolve_model_endpoints(model_cfg, config.llm)
+                pool_key = tuple(
+                    (ep.base_url, ep.api_key, ep.max_concurrency) for ep in endpoints
+                )
+                endpoint_pool = self._pools.get(pool_key)
+                if endpoint_pool is None:
+                    endpoint_pool = EndpointPool(endpoints, timeout=model_cfg.timeout)
+                    self._pools[pool_key] = endpoint_pool
+                client = build_client(
+                    model_cfg,
+                    config.llm,
+                    mock_llm=mock_llm,
+                    rate_limiter=self.rate_limiter,
+                    endpoint_pool=endpoint_pool,
+                )
             self._clients[role] = client
             self._owns_client[role] = model_cfg.provider != "mock"
         self.model_configs: dict[str, ModelConfig] = {
@@ -87,6 +107,9 @@ class ClientPool:
             close = getattr(client, "close", None)
             if close is not None:
                 await close()
+        for pool in self._pools.values():
+            await pool.close()
+        self._pools.clear()
 
 
 class Sampler:

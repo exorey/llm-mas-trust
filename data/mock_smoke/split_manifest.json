@@ -1,0 +1,21 @@
+{
+  "eval_count": 1,
+  "eval_fraction": 0.2,
+  "eval_hash": "7e799746579298e37fc1305d22a6ff8bb7ffa3549294300d1b2e161bab50a34a",
+  "eval_root_uids": [
+    "mock-00003"
+  ],
+  "gold_file_sha256": "0cd982ed2b1e2761cfa57189beacd1b3f9840f7a99456e03759df341f480450c",
+  "roots_file_sha256": "c139f54a974d7f5e06e93c250a245f2f7f63cee9465bf05e726b30981ec768f2",
+  "roots_total": 5,
+  "salt": "mock-split-v1",
+  "schema_version": 1,
+  "train_count": 4,
+  "train_hash": "86823e6cf9c6b638d66cbad73717f7b07beff4a03f7a76922bd94c578dbd474d",
+  "train_root_uids": [
+    "mock-00000",
+    "mock-00001",
+    "mock-00002",
+    "mock-00004"
+  ]
+}

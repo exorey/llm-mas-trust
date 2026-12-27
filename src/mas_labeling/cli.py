@@ -10,6 +10,7 @@ Subcommands:
   sft                  build streaming orchestrator/subagent SFT role examples
   eval                 run the held-out 7x5 trust evaluation matrix
   status               read-only status of a labeling run
+  check-endpoints      preflight vLLM/OpenAI-compatible replica health and model names
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ from .eval import (
 )
 from .eval.conditions import derive_mock_evidence_map, write_mock_eval_evidence_mapping
 from .export import open_readonly
+from .llm import check_config_endpoints
 from .projection import projection_from_config
 from .runner import export_and_report, run_pipeline
 from .sft import (
@@ -176,7 +178,7 @@ def _cmd_build_corpus(args: argparse.Namespace) -> int:
 def _cmd_project(args: argparse.Namespace) -> int:
     rows: list[dict[str, Any]] = []
     for config_path in args.config:
-        config = load_config(config_path)
+        config = load_config(config_path, deploy=args.deploy)
         roots_total = None
         roots_train = None
         roots_eval = None
@@ -258,7 +260,7 @@ def _mock_options_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    config = load_config(args.config)
+    config = load_config(args.config, deploy=getattr(args, "deploy", None))
     data_dir = Path(args.data_dir) if args.data_dir else Path(config.data.roots_path).parent
     run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / config.run.name
     shards: list[int] | None = None
@@ -315,7 +317,7 @@ def _print_report_kpis(report: dict[str, Any]) -> None:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    config = load_config(args.config)
+    config = load_config(args.config, deploy=getattr(args, "deploy", None))
     result = export_and_report(config, run_dir=args.run_dir)
     if args.json:
         _print_json(result)
@@ -408,10 +410,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
         except json.JSONDecodeError:
             meta[row["key"]] = row["value"]
     manifest = meta.get("run_manifest") or {}
+    shard_count = manifest.get("shard_count")
+    if shard_count is None:
+        shard_count = (manifest.get("config") or {}).get("run", {}).get("shard_count")
     out = {
         "run_dir": str(args.run_dir),
         "run_id": manifest.get("run_id"),
         "config_hash": manifest.get("config_hash"),
+        "science_hash": manifest.get("science_hash", manifest.get("config_hash")),
+        "runtime_hash": manifest.get("runtime_hash"),
+        "shard_count": shard_count,
         "pairs": pair_count,
         "nodes": node_count,
         "root_status": {str(r["status"]): int(r["c"]) for r in root_rows},
@@ -422,6 +430,38 @@ def _cmd_status(args: argparse.Namespace) -> int:
     }
     _print_json(out)
     return 0
+
+
+def _cmd_check_endpoints(args: argparse.Namespace) -> int:
+    config = load_config(args.config, deploy=getattr(args, "deploy", None))
+    result = check_config_endpoints(config, timeout=float(args.timeout))
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"default_model: {result['default_model']}")
+        for role, info in result["roles"].items():
+            if info.get("error"):
+                print(f"  role {role}: ERROR {info['error']}")
+            elif info["provider"] == "mock":
+                print(f"  role {role}: mock ({info['model']})")
+            else:
+                print(f"  role {role}: {info['model']} -> {', '.join(info.get('endpoints', []))}")
+        for row in result["endpoints"]:
+            status = "OK" if row["ok"] and row["model_match"] else "FAIL"
+            latency = f"{row['latency_ms']:.1f}ms" if row.get("latency_ms") is not None else "n/a"
+            extra = ""
+            if row.get("error"):
+                extra += f" error={row['error']}"
+            if row["ok"] and not row["model_match"]:
+                extra += (
+                    f" served={row['served_models']} expected={row['checked_models']}"
+                )
+            print(
+                f"  [{status}] {row['base_url']} latency={latency} "
+                f"roles={','.join(row['roles'])}{extra}"
+            )
+        print(f"ok: {result['ok']}")
+    return 0 if result["ok"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -466,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-dir", default=None)
     p.add_argument("--m-eff", type=float, default=None)
     p.add_argument("--roots-total", type=int, default=None)
+    p.add_argument("--deploy", default=None, help="optional deployment overlay YAML")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_project)
 
@@ -480,6 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-report", action="store_true")
     p.add_argument("--report-only", action="store_true")
     p.add_argument("--worker-prefix", default="worker")
+    p.add_argument("--deploy", default=None, help="optional deployment overlay YAML")
     p.add_argument("--mock-subagent-tools", action="store_true")
     p.add_argument("--mock-identical-candidates", action="store_true")
     p.add_argument("--mock-correct-by-turn", default=None)
@@ -489,6 +531,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("export", help="re-export and rebuild report")
     p.add_argument("--config", required=True)
     p.add_argument("--run-dir", required=True)
+    p.add_argument("--deploy", default=None, help="optional deployment overlay YAML")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_export)
 
@@ -515,6 +558,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="read-only labeling run status")
     p.add_argument("--run-dir", required=True)
     p.set_defaults(func=_cmd_status)
+
+    p = sub.add_parser(
+        "check-endpoints",
+        help="preflight vLLM/OpenAI-compatible replicas (/v1/models health, model name, latency)",
+    )
+    p.add_argument("--config", required=True)
+    p.add_argument("--deploy", default=None, help="optional deployment overlay YAML")
+    p.add_argument("--timeout", type=float, default=10.0)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_check_endpoints)
     return parser
 
 
