@@ -10,8 +10,7 @@
 #
 # Environment:
 #   CONFIG   scientific config (default configs/browsecomp_strict.yaml)
-#   DEPLOY   optional deploy overlay (e.g. configs/deploy/8gpu.yaml,
-#            configs/deploy/routerai.yaml)
+#   DEPLOY   optional deploy overlay (e.g. configs/deploy/8gpu.yaml)
 #   RUN_DIR, DATA_DIR, SHARDS, MAX_ROOTS, FRESH=1, MODEL_ID, VLLM_BASE_URLS
 #   VLLM_API_KEY (defaults to EMPTY for local vLLM)
 # Values passed in the environment override values from .env.

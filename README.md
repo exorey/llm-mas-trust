@@ -29,9 +29,9 @@ most the bridges. Gold answers live only in the scorer / judge prompt.
   and prices, decoding, prompts and tokenizer, split, cascade, qrels/data
   paths, `run.context_max_tokens`. Changing these in an existing run directory
   is refused.
-- Deploy overlay (`--deploy`, examples `configs/deploy/8gpu.yaml`,
-  `configs/deploy/routerai.yaml`): endpoints, workers, concurrency, rate
-  limits, timeouts, retry caps, `storage.busy_timeout`. Changing these on resume is allowed and recorded as
+- Deploy overlay (`--deploy`, example `configs/deploy/8gpu.yaml`):
+  endpoints, workers, concurrency, rate limits, timeouts, retry caps,
+  `storage.busy_timeout`. Changing these on resume is allowed and recorded as
   `runtime_config_changed`.
 - `run.shard_count` is checked on its own on resume: changing the frozen shard
   partition is refused.

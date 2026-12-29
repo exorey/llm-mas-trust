@@ -2,7 +2,7 @@
 # Smoke gate: K=4 N=4 B=144 M_max=2 D_max=10,
 # judge 64/temp0, target 42 pairs on the shipped 5-root mock dataset.
 # Endpoints/concurrency/timeouts/verify_ssl come from the deploy overlay
-# (configs/deploy/routerai.yaml is the example). The model id is the name the
+# (supply your own deploy overlay for the gateway). The model id is the name the
 # gateway serves in /v1/models (basename-tolerant preflight match).
 run:
   name: api-smoke

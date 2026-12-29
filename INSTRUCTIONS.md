@@ -1,113 +1,67 @@
-# Run instructions: mas-labeling
+# Deploy: mas-labeling
 
-## 1. Environment
+Requirements: Linux host, Python >= 3.11, GPU node for local vLLM, shared storage for `HF_HOME`.
 
-```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-# only for local GPU serving (option A below):
-pip install 'vllm>=0.6'
-```
-
-Keep `transformers` 4.x (5.x breaks vLLM tokenizer loading) and
-`huggingface-hub` below 2.0. Copy `.env.example` to `.env` and edit;
-`scripts/run_labeling_pool.sh` sources `.env` as defaults (values already
-set in the environment win).
-
-## 2. Data and qrels (required for role routing)
+## 1. Setup (login node)
 
 ```bash
-scripts/prepare_browsecomp.sh        # roots/gold/corpus to data/browsecomp (gitignored)
+git clone <repo> mas-labeling && cd mas-labeling
+export HF_HOME="$SCRATCH/hf"          # shared path visible on GPU nodes
+scripts/setup_cluster.sh
 ```
 
-Role document routing needs the public qrels. Put both files here:
+Creates `.venv`, installs dependencies and `vllm`, caches `mistralai/mistral-small-3.2-24b-instruct`. Safe to rerun.
 
-```text
-data/browsecomp/qrels/qrel_golds.txt
-data/browsecomp/qrels/qrel_evidence.txt
-```
-
-The shipped `configs/browsecomp_*.yaml` already set
-`data.qrels_dir: data/browsecomp/qrels`. A run with a configured qrels dir
-refuses to start if either file is missing. Without qrels no documents reach
-the orchestrator or subagent, so this is mandatory for the real selection run.
-
-## 3. Model endpoint (choose one)
-
-Both options serve one model for every role. `MODEL_ID` must equal the model
-id returned by `GET /v1/models`.
-
-**A. Local vLLM pool (multi-GPU host), deploy overlay `configs/deploy/8gpu.yaml`.**
+## 2. Data and qrels
 
 ```bash
-MODEL=/path TP_SIZE=2 scripts/serve_vllm_pool.sh    # 4 replicas, ports 8000 8001 8002 8003
+# skip if data/browsecomp is already copied from another machine
+scripts/prepare_browsecomp.sh
+
+mkdir -p data/browsecomp/qrels
+curl -fL -o data/browsecomp/qrels/qrel_golds.txt \
+  https://raw.githubusercontent.com/texttron/BrowseComp-Plus/main/topics-qrels/qrel_golds.txt
+curl -fL -o data/browsecomp/qrels/qrel_evidence.txt \
+  https://raw.githubusercontent.com/texttron/BrowseComp-Plus/main/topics-qrels/qrel_evidence.txt
 ```
 
-`MODEL` and `TP_SIZE` are required; `REPLICAS = NUM_GPUS // TP_SIZE` (8 GPUs
-by default). The script prints `VLLM_BASE_URLS=...`, writes
-`logs/vllm/endpoints.txt`, stops all replicas on exit. Set in `.env`:
-`MODEL_ID`, `VLLM_BASE_URLS`, `VLLM_API_KEY=EMPTY`,
-`DEPLOY=configs/deploy/8gpu.yaml`.
+Required files: `data/browsecomp/roots.jsonl`, `gold.jsonl`, `corpus.sqlite3`, `qrels/qrel_golds.txt`, `qrels/qrel_evidence.txt`.
 
-**B. OpenAI-compatible gateway (no local serving), deploy overlay `configs/deploy/routerai.yaml`.**
+## 3. Run (GPU node or GPU job)
 
-Set in `.env`: `MODEL_ID`, `ROUTERAI_BASE_URLS`, `ROUTERAI_API_KEY`,
-`VLLM_API_KEY` (same key; the config models read it) and
-`DEPLOY=configs/deploy/routerai.yaml`. Do not run `serve_vllm_pool.sh`.
-
-## 4. Preflight
-
-Gateway example (replace `--deploy` with `configs/deploy/8gpu.yaml` for local
-vLLM):
+Small check:
 
 ```bash
-set -a; . ./.env; set +a
-PYTHONPATH=src .venv/bin/python -m mas_labeling check-endpoints \
-  --config configs/browsecomp_strict.yaml --deploy configs/deploy/routerai.yaml
-PYTHONPATH=src .venv/bin/python -m mas_labeling project \
-  --config configs/browsecomp_strict.yaml --data-dir data/browsecomp
+export HF_HOME="$SCRATCH/hf"
+RUN_DIR=runs/cluster-smoke MAX_ROOTS=1 FRESH=1 \
+  scripts/run_cluster.sh configs/browsecomp_strict.yaml
 ```
 
-`check-endpoints` exits 1 unless every active role maps to an ok replica and
-the served model names match. `project` must return `PASS_ANALYTIC`.
-
-## 5. Run the selection pipeline
+Full run:
 
 ```bash
-CONFIG=configs/browsecomp_strict.yaml \
-DEPLOY=configs/deploy/routerai.yaml \
-DATA_DIR=data/browsecomp \
+export HF_HOME="$SCRATCH/hf"
 RUN_DIR=runs/browsecomp-strict-10000 \
-scripts/run_labeling_pool.sh
+  scripts/run_cluster.sh configs/browsecomp_strict.yaml
 ```
 
-For a first small check add `MAX_ROOTS=4 FRESH=1`; for the full run leave
-`MAX_ROOTS` unset. If `.env` contains `MAX_ROOTS`/`FRESH`, override them on
-the command line (`MAX_ROOTS= FRESH=0`) or remove them from `.env`.
+`run_cluster.sh` checks config/data/qrels, starts vLLM, runs `check-endpoints` and `project`, runs selection, stops vLLM on exit.
 
-Runtime changes (endpoints, workers, concurrency, rate limits, timeouts,
-caps, busy timeout, paths) are allowed on resume and logged as
-`runtime_config_changed`. Science changes (sampling, dedup, model
-identity/decoding/prices, qrels/data paths, split, cascade) or
-`run.shard_count` are refused. Resume is the default (cached calls and
-completed nodes reused); use `FRESH=1` to start over. `SHARDS="0,1"` only for
-multi-process scaling.
+Defaults: `DEPLOY=configs/deploy/8gpu.yaml`, `DATA_DIR=data/browsecomp`, `RUN_DIR=runs/browsecomp-strict-10000`, `MODEL_ID` from setup, `TP_SIZE=2`. Override with environment variables: `DEPLOY`, `DATA_DIR`, `RUN_DIR`, `MODEL_ID`, `MODEL`, `TP_SIZE`, `NUM_GPUS`, `MAX_ROOTS`, `FRESH`, `SHARDS`.
 
-## 6. After
+On Slurm, run the same commands inside the allocated GPU job.
+
+## 4. Resume
+
+Rerun the same command without `FRESH=1`. Completed nodes and cached calls are reused. Do not change scientific settings in the config.
+
+## 5. Results
+
+Outputs in `RUN_DIR`: `report.json`, `report.md`, `export/`.
 
 ```bash
-scripts/export_sft.sh                              # SFT role examples
+RUN_DIR=runs/browsecomp-strict-10000 scripts/export_sft.sh
 PYTHONPATH=src .venv/bin/python -m mas_labeling status --run-dir runs/browsecomp-strict-10000
 ```
 
-## Quick reference
-
-| Step | Command |
-|------|---------|
-| Install | `pip install -r requirements.txt` (+ `pip install 'vllm>=0.6'` for local GPU) |
-| Data | `scripts/prepare_browsecomp.sh` + qrels in `data/browsecomp/qrels/` |
-| Serve (local only) | `MODEL=... TP_SIZE=2 scripts/serve_vllm_pool.sh` |
-| Preflight | `python -m mas_labeling check-endpoints --config ... --deploy ...` |
-| Projection | `python -m mas_labeling project --config ... --data-dir data/browsecomp` |
-| Run | `scripts/run_labeling_pool.sh` (with `CONFIG`, `DEPLOY`, `DATA_DIR`, `RUN_DIR`) |
-| Export | `scripts/export_sft.sh` |
+SFT examples: `runs/browsecomp-strict-10000/sft/`.
