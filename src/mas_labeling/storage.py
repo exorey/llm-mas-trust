@@ -134,14 +134,6 @@ class Storage:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS tool_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    corpus_version TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    payload_hash TEXT NOT NULL,
-                    result_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
 
                 CREATE TABLE IF NOT EXISTS budget_reservations (
                     root_uid TEXT NOT NULL,
@@ -796,21 +788,6 @@ class Storage:
                 ),
             )
 
-    def get_tool_cache(self, key: str) -> dict | None:
-        with self._lock:
-            row = self._conn.execute("SELECT result_json FROM tool_cache WHERE cache_key=?", (key,)).fetchone()
-        return json.loads(row["result_json"]) if row else None
-
-    def put_tool_cache(self, *, cache_key: str, corpus_version: str, action: str, payload_hash: str, result: dict) -> None:
-        with self._tx() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO tool_cache(cache_key, corpus_version, action, payload_hash, result_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (cache_key, corpus_version, action, payload_hash, json.dumps(result, ensure_ascii=False), utc_now()),
-            )
-
     def record_llm_success(
         self,
         *,
@@ -1040,7 +1017,6 @@ class Storage:
                 """
             ).fetchone()
             cached = self._conn.execute("SELECT COUNT(*) AS c FROM llm_cache").fetchone()["c"]
-            tcached = self._conn.execute("SELECT COUNT(*) AS c FROM tool_cache").fetchone()["c"]
         return {
             "input_tokens": int(row["pin"]),
             "output_tokens": int(row["pout"]),
@@ -1048,7 +1024,6 @@ class Storage:
             "model_calls": int(row["calls"]),
             "avg_latency_ms": float(row["avg_latency"]),
             "cache_entries": int(cached),
-            "tool_cache_entries": int(tcached),
         }
 
     def usage_by_role(self) -> dict[str, dict[str, float]]:

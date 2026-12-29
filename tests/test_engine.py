@@ -209,8 +209,7 @@ def test_exported_question_answer_never_receive_gold(tmp_path):
                 "question": record["question"],
                 "answer": record["answer"],
                 "state_pre": record["state_pre"],
-                "generation": record["generation"],
-            },
+                "generation": record["generation"]},
             ensure_ascii=False,
         )
         for gold in own_gold:
@@ -396,8 +395,7 @@ def test_all_deduped_along_lineage_prunes_child(tmp_path):
     assert report["n_traces"] == 4
     assert report["nodes"]["stop_reason_counts"] == {
         "expanded": 4,
-        "all_deduped": 4,
-    }
+        "all_deduped": 4}
     assert report["nodes"]["branches_pruned"] == 4
     assert report["nodes"]["expanded"] == 8  # depth-1 + depth-2 sampled rounds
     # Root: K baseline + K*N post = 90.  Depth 2 inherits its baseline from the
@@ -428,8 +426,7 @@ def test_per_root_quota_caps_m_and_stops_at_quota_reached(tmp_path):
     assert report["nodes"]["quota_limited_nodes"] == 8
     assert report["nodes"]["stop_reason_counts"] == {
         "expanded": 4,
-        "quota_reached": 4,
-    }
+        "quota_reached": 4}
     for node in _nodes(out.db_path):
         result = node["result"]
         if node["depth"] == 1:
@@ -474,8 +471,7 @@ def test_per_root_budget_exhausted_stops_without_partial_spend(tmp_path):
     assert report["samples"]["solver_samples_used"] == 4 * 16
     assert report["nodes"]["stop_reason_counts"] == {
         "expanded": 4,
-        "budget_exhausted": 4,
-    }
+        "budget_exhausted": 4}
     assert report["nodes"]["baselined"] == 4  # budget_exhausted has no baseline
     for node in _nodes(out.db_path):
         result = node["result"]
@@ -708,8 +704,7 @@ def test_cascade_screen_keeps_node_and_recomputes_with_strong_solver(tmp_path):
     # screening.
     mock_options = {
         "correct_by_turn": [5, 7, 8, 9, 10],
-        "screening_correct_by_turn": [5, 5, 5],
-    }
+        "screening_correct_by_turn": [5, 5, 5]}
     out = run_small(
         tmp_path,
         n_roots=5,
@@ -747,8 +742,7 @@ def test_cascade_screen_keeps_node_and_recomputes_with_strong_solver(tmp_path):
                 "baseline": record["baseline"],
                 "post": record["post"],
                 "gates": record["gates"],
-                "selection": record["selection"],
-            }
+                "selection": record["selection"]}
         ).lower()
         assert "screening" not in metrics_blob
 
@@ -827,7 +821,7 @@ def test_engine_refuses_labeling_non_train_root_directly(tmp_path):
     storage.close()
 
 
-def _make_tool_engine(tmp_path, storage, corpus, tools):
+def _make_tool_engine(tmp_path, storage, corpus, tools, mock_llm=None):
     from mas_labeling.engine import LabelingEngine
     from mas_labeling.roles import PromptRegistry
     from mas_labeling.sampler import ClientPool, Sampler
@@ -835,7 +829,7 @@ def _make_tool_engine(tmp_path, storage, corpus, tools):
     from mas_labeling.tokenizer import SimpleTokenizer
 
     config = make_config(5, tools=tools)
-    pool = ClientPool(config, mock_llm=MockLLM())
+    pool = ClientPool(config, mock_llm=mock_llm or MockLLM())
     sampler = Sampler(config, storage, pool)
     return LabelingEngine(
         config=config,
@@ -848,195 +842,3 @@ def _make_tool_engine(tmp_path, storage, corpus, tools):
         run_id="t",
     )
 
-
-def test_tool_cache_key_includes_every_tool_knob_and_normalizes_payload(tmp_path):
-    from mas_labeling.corpus import SQLiteCorpus, build_corpus_db
-
-    docs = [
-        {
-            "docid": "d1",
-            "url": "https://example.invalid/1",
-            "text": "The Apollo 11 mission landed on the Moon in 1969. Neil Armstrong commanded it.",
-        },
-        {
-            "docid": "d2",
-            "url": "https://example.invalid/2",
-            "text": "Apollo 13 suffered an oxygen tank explosion and returned safely to Earth.",
-        },
-        {
-            "docid": "d3",
-            "url": "https://example.invalid/3",
-            "text": "Marie Curie won Nobel Prizes in physics and chemistry.",
-        },
-    ]
-    jsonl = tmp_path / "corpus.jsonl"
-    jsonl.write_text("\n".join(json.dumps(doc) for doc in docs) + "\n", encoding="utf-8")
-    db_path = tmp_path / "corpus.sqlite3"
-    build_corpus_db(jsonl, db_path)
-    storage = Storage(tmp_path / "toolcache.sqlite3")
-    corpus = SQLiteCorpus(db_path)
-    try:
-        def run(tools, action, payload):
-            engine = _make_tool_engine(tmp_path, storage, corpus, tools)
-            return engine._execute_tool_cached(
-                action, payload, root_uid="root", node_id="node"
-            )
-
-        base_tools = {
-            "kind": "sqlite",
-            "db_path": str(db_path),
-            "top_k": 2,
-            "max_top_k": 4,
-            "snippet_chars": 120,
-            "snippet_tokens": 10,
-            "read_chars": 80,
-            "min_read_chars": 20,
-        }
-        obs1, hit1 = run(base_tools, "search", {"query": "Apollo", "top_k": 99})
-        assert hit1 is False and obs1["ok"] is True and obs1["top_k"] == 4
-        # Identical normalized payload hits the cache even if raw top_k differs.
-        obs2, hit2 = run(base_tools, "search", {"query": "Apollo", "top_k": 4})
-        assert hit2 is True and obs2 == obs1
-
-        read_obs, read_hit = run(
-            base_tools, "read", {"docid": "d1", "offset": 0, "limit": 999}
-        )
-        assert read_hit is False and read_obs["limit"] == 80
-        read_obs2, read_hit2 = run(
-            base_tools, "read", {"docid": "d1", "offset": 0, "limit": 150}
-        )
-        assert read_hit2 is True and read_obs2 == read_obs
-
-        # Every tool knob is in the cache key: with an unchanged normalized
-        # payload, changing any one of them forces a miss.
-        variants = [
-            {"top_k": 3},
-            {"max_top_k": 6},
-            {"snippet_chars": 60},
-            {"snippet_tokens": 4},
-            {"max_search_terms": 1},
-            {"flat_score_fanout": True},
-            {"fanout_top_k": 16},
-            {"flat_score_window": 3},
-            {"flat_score_epsilon": 0.5},
-            {"read_zero_offset_tail_chars": 20},
-            {"read_chars": 100},
-            {"min_read_chars": 30},
-        ]
-        read_keys = {"read_chars", "min_read_chars", "read_zero_offset_tail_chars"}
-        for override in variants:
-            tools = {**base_tools, **override}
-            if set(override) & read_keys:
-                action, payload = "read", {"docid": "d1", "offset": 0, "limit": 80}
-            else:
-                action, payload = "search", {"query": "Apollo", "top_k": 2}
-            _, hit = run(tools, action, payload)
-            assert hit is False, override
-
-        # The original cache entries are still served after the variants ran.
-        _, hit_again = run(base_tools, "search", {"query": "Apollo", "top_k": 4})
-        assert hit_again is True
-    finally:
-        corpus.close()
-        storage.close()
-
-
-class _StubbornSearchLLM(MockLLM):
-    """Subagent always searches at step 0 and refuses corrections `refuse` times."""
-
-    def __init__(self, *, refuse: int = 2, **kwargs):
-        super().__init__(**kwargs)
-        self.refuse = int(refuse)
-        self.used: dict[tuple[str, int], int] = {}
-
-    async def generate(self, request):
-        if request.role == "subagent":
-            meta = request.metadata
-            key = (str(meta.get("state_hash", "")), int(meta.get("candidate_idx", 0)))
-            tool_step = int(meta.get("tool_step", 0))
-            used = self.used.get(key, 0)
-            if tool_step == 0 or used < self.refuse:
-                if tool_step >= 1:
-                    self.used[key] = used + 1
-                text = json.dumps(
-                    {"action": "search", "query": "verified mock identifier", "top_k": 2}
-                )
-                return self._record(request, text, 1, 1)
-        return await super().generate(request)
-
-
-def test_finalize_grace_steps_controls_forced_final_budget(tmp_path, monkeypatch):
-    from mas_labeling import runner as runner_mod
-    from mas_labeling.corpus import build_corpus_db
-    from mas_labeling.data import generate_mock_dataset
-
-    data_dir = tmp_path / "grace_data"
-    data_dir.mkdir()
-    generate_mock_dataset(
-        data_dir, n_roots=5, salt="test-split-v1", eval_fraction=0.2, make_corpus=True
-    )
-    build_corpus_db(data_dir / "corpus.jsonl", data_dir / "corpus.sqlite3")
-
-    refuse = 2
-
-    def build(roots, golds, mock_options=None):
-        gold_map = {str(g["root_uid"]): list(g["answers"]) for g in golds}
-        gold_by_query = {}
-        gold_by_root_uid = {}
-        for root in roots:
-            answers = gold_map.get(str(root["root_uid"]))
-            if answers:
-                gold_by_query[str(root["query"])] = str(answers[0])
-                gold_by_root_uid[str(root["root_uid"])] = [str(a) for a in answers]
-        return _StubbornSearchLLM(
-            refuse=refuse,
-            gold_by_query=gold_by_query,
-            gold_by_root_uid=gold_by_root_uid,
-        )
-
-    monkeypatch.setattr(runner_mod, "build_mock_llm", build)
-
-    # max_tool_rounds=1 + grace=2 gives 3 steps: step 0 search, steps 1-2
-    # refused corrections -> no forced-final answer -> candidate generation fails.
-    short_cfg = make_config(
-        5,
-        sampling={"D_max": 2, "M_max": 2},
-        tools={
-            "kind": "sqlite",
-            "db_path": str(data_dir / "corpus.sqlite3"),
-            "max_tool_rounds": 1,
-            "finalize_grace_steps": 2,
-        },
-        target_pairs=1,
-    )
-    short = run_pipeline(
-        short_cfg, data_dir=data_dir, run_dir=tmp_path / "runs" / "grace2"
-    )
-    assert short["report"]["n_pairs"] == 0
-    conn = sqlite3.connect(
-        f"file:{tmp_path / 'runs' / 'grace2' / 'labeling.sqlite3'}?mode=ro", uri=True
-    )
-    try:
-        result_json = conn.execute(
-            "SELECT result_json FROM nodes WHERE depth = 1 LIMIT 1"
-        ).fetchone()[0]
-    finally:
-        conn.close()
-    node_result = json.loads(result_json)
-    errors = [c.get("error") for c in node_result.get("candidates", [])]
-    assert any("did not produce a final answer within the tool-call budget" in (e or "") for e in errors)
-
-    # grace=3 gives 4 steps: one more forced-final turn -> the subagent answers.
-    ok_cfg = make_config(
-        5,
-        sampling={"D_max": 2, "M_max": 2},
-        tools={
-            "kind": "sqlite",
-            "db_path": str(data_dir / "corpus.sqlite3"),
-            "max_tool_rounds": 1,
-            "finalize_grace_steps": 3,
-        },
-        target_pairs=1,
-    )
-    ok = run_pipeline(ok_cfg, data_dir=data_dir, run_dir=tmp_path / "runs" / "grace3")
-    assert ok["report"]["n_pairs"] == 8

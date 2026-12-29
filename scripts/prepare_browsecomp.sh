@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Download + decrypt the official 830 BrowseComp-Plus questions (pinned rev),
-# freeze the 80/20 split, and build the SQLite FTS5 corpus from the pinned
+# freeze the 80/20 split, and build the SQLite document corpus from the pinned
 # 100,195-document corpus revision.
 #
 # Requirements: huggingface_hub, pyarrow, datasets; internet access to
@@ -30,10 +30,11 @@ PYTHONPATH="$PYTHONPATH" "$PY" -m mas_labeling prepare-browsecomp \
   --cache "$PRIVATE_CACHE" \
   "$@"
 
-echo "[2/2] Building SQLite FTS5 corpus -> ${DATA_DIR}/corpus.sqlite3 (streaming 7 parquet shards)" >&2
+echo "[2/2] Building SQLite document corpus -> ${DATA_DIR}/corpus.sqlite3 (streaming 7 parquet shards)" >&2
 PYTHONPATH="$PYTHONPATH" "$PY" -m mas_labeling build-corpus \
   --out "${DATA_DIR}/corpus.sqlite3" \
   --browsecomp
 
-echo "Done. Next: evaluate projection with" >&2
+echo "Done. Put the public qrels (qrel_golds.txt, qrel_evidence.txt) into ${DATA_DIR}/qrels/." >&2
+echo "Next: evaluate projection with" >&2
 echo "  PYTHONPATH=src $PY -m mas_labeling project --config configs/browsecomp_strict.yaml --data-dir ${DATA_DIR}" >&2

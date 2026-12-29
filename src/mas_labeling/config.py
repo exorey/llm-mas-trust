@@ -124,6 +124,9 @@ class RunConfig(_Strict):
     root_max_attempts: int = 1
     require_projection_pass: bool = True
     max_solver_samples: int | None = None
+    # Token budget for the subagent prompt: gold docs full texts plus whole
+    # negative doc texts fill the remaining space (never truncated).
+    context_max_tokens: int = 24000
     max_labeling_usd: float | None = None
     max_labeling_tokens: int | None = None
 
@@ -257,15 +260,36 @@ class EndpointConfig(_Strict):
     base_urls: list[str]
     api_key_env: str | None = None
     max_concurrency: int | None = None
+    # TLS: verify_ssl False disables cert verification (untrusted/mirror gateways);
+    # ca_bundle is an explicit CA bundle path. Defaults stay strict everywhere.
+    verify_ssl: bool = True
+    ca_bundle: str | None = None
+
+    @field_validator("verify_ssl", mode="before")
+    @classmethod
+    def _coerce_verify_ssl(cls, value: Any) -> Any:
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off")
+        return bool(value)
+
+    @field_validator("ca_bundle", mode="before")
+    @classmethod
+    def _coerce_ca_bundle(cls, value: Any) -> Any:
+        if value in (None, ""):
+            return None
+        p = str(value).strip()
+        return p if p else None
 
     @field_validator("base_urls", mode="before")
     @classmethod
-    def _coerce_urls(cls, value: Any) -> Any:
+    def _coerce_base_urls(cls, value: Any) -> Any:
         return _coerce_url_list(value)
 
     @field_validator("base_urls")
     @classmethod
-    def _nonempty_urls(cls, value: list[str]) -> list[str]:
+    def _nonempty_base_urls(cls, value: list[str]) -> list[str]:
         out = [str(url).strip() for url in value if str(url).strip()]
         if not out:
             raise ValueError("base_urls must contain at least one URL")
@@ -465,69 +489,22 @@ class TokenizerConfig(_Strict):
 
 
 class ToolsConfig(_Strict):
+    """Corpus database location for the labeling path.
+
+    Documents only: no agent performs search or read. Only the corpus db
+    path survives, and it is the labeling corpus itself (start documents and
+    negative fill read its documents from here).
+    """
     kind: Literal["none", "sqlite"] = "none"
     db_path: str | None = None
     corpus_version: str | None = None
-    # `top_k` is the default search fan-out and the default agent-request cap.
-    top_k: int = 5
-    # Optional higher hard cap for agent-requested top_k (and fanout results).
-    max_top_k: int | None = None
-    snippet_chars: int = 700
-    # FTS5 snippet() token window; keep separate from the char truncation so
-    # the observation size is fully configurable.
-    snippet_tokens: int = 28
-    read_chars: int = 2400
-    min_read_chars: int = 100
-    max_search_terms: int = 24
-    max_tool_rounds: int = 4
-    # Extra model turns after the tool budget is exhausted for the forced-final
-    # correction/answer cycle (old hardcode was +3).
-    finalize_grace_steps: int = 3
-    cache: bool = True
-    # H0 reading-mechanics knobs (defaults keep the original behavior):
-    # if the top BM25 window is flat, expand search results up to fanout_top_k.
-    flat_score_fanout: bool = False
-    fanout_top_k: int = 32
-    flat_score_window: int = 5
-    flat_score_epsilon: float = 0.25
-    # When > 0, read(offset=0) returns a head+tail window of the document.
-    read_zero_offset_tail_chars: int = 0
 
     @model_validator(mode="after")
     def _sqlite(self) -> "ToolsConfig":
         if self.kind == "sqlite" and not self.db_path:
             raise ValueError("tools.db_path is required for kind=sqlite")
-        if self.top_k < 1 or self.max_tool_rounds < 0:
-            raise ValueError("invalid tool limits")
-        if self.max_top_k is not None and self.max_top_k < 1:
-            raise ValueError("max_top_k must be >= 1 when set")
-        if self.max_top_k is not None and self.max_top_k < self.top_k:
-            raise ValueError("max_top_k must be >= top_k")
-        if self.snippet_chars < 1 or self.snippet_tokens < 1:
-            raise ValueError("snippet_chars and snippet_tokens must be >= 1")
-        if self.min_read_chars < 1 or self.read_chars < self.min_read_chars:
-            raise ValueError("require read_chars >= min_read_chars >= 1")
-        if self.max_search_terms < 1:
-            raise ValueError("max_search_terms must be >= 1")
-        if self.finalize_grace_steps < 1:
-            raise ValueError("finalize_grace_steps must be >= 1")
-        if self.fanout_top_k < 1 or self.flat_score_window < 1:
-            raise ValueError("fanout_top_k and flat_score_window must be >= 1")
-        if self.flat_score_epsilon < 0:
-            raise ValueError("flat_score_epsilon must be >= 0")
-        if self.read_zero_offset_tail_chars < 0:
-            raise ValueError("read_zero_offset_tail_chars must be >= 0")
         return self
 
-    @property
-    def agent_max_top_k(self) -> int:
-        return int(self.max_top_k if self.max_top_k is not None else self.top_k)
-
-    @property
-    def effective_fanout_top_k(self) -> int:
-        if self.max_top_k is not None:
-            return min(int(self.fanout_top_k), int(self.max_top_k))
-        return int(self.fanout_top_k)
 
 
 class DataConfig(_Strict):
@@ -543,15 +520,21 @@ class DataConfig(_Strict):
             raise ValueError("eval_fraction must be in [0, 1)")
         return value
 
+    # Optional directory with public qrel files (qrel_golds.txt, qrel_evidence.txt).
+    # When set, the engine discloses per-root start docids in role prompts.
+    qrels_dir: str | None = None
+
 
 class CascadeConfig(_Strict):
     """Optional safe model cascade.
 
     "off" uses one fixed solver and all K samples are from that solver.
-    "screen" runs a cheap screening baseline first and prunes a node only when
-    the screening model's baseline is below `screen_min_p_pre`.  Screening
-    samples never enter exported metrics; every kept node recomputes baseline
-    and all post measurements from scratch with the configured strong solver.
+    "screen" runs a cheap screening baseline first on the root and prunes it
+    only when the screening model's baseline is below `screen_min_p_pre`.
+    Screening samples never enter exported metrics; a kept root measures its
+    baseline and all posts with the configured strong solver.  Every non-root
+    node inherits its baseline n_pre from the parent candidate's n_post
+    (child s_pre equals that candidate's s_post) and skips screening.
     A screening false negative can reduce yield, never corrupt p-hat, so the
     projection gate must use the measured screen retention factor.
     """

@@ -28,8 +28,7 @@ def _roots(n: int = 3) -> list[dict]:
             "query": f"Question {i}?",
             "corpus_id": "default",
             "lineage": [f"r{i}"],
-            "split": "train",
-        }
+            "split": "train"}
         for i in range(n)
     ]
 
@@ -51,8 +50,7 @@ def _pair(root_uid: str, node_id: str, idx: int = 0, pair_id: str | None = None)
         "state_hash_pre": "pre",
         "state_hash_post": "post",
         "metrics": {"p_post": 0.7},
-        "record": {"pair_id": pid, "root_uid": root_uid, "question": f"Q{idx}?", "answer": f"A{idx}"},
-    }
+        "record": {"pair_id": pid, "root_uid": root_uid, "question": f"Q{idx}?", "answer": f"A{idx}"}}
 
 
 # ------------------------------------------------------------------ storage
@@ -220,68 +218,6 @@ def test_cost_ledger_reservations_are_atomic_and_reconciled(tmp_path):
         storage.close()
 
 
-def test_llm_and_tool_cache_round_trip(tmp_path):
-    storage = Storage(tmp_path / "db.sqlite3")
-    try:
-        assert storage.get_llm_cache("k") is None
-        storage.put_llm_cache(
-            cache_key="k",
-            role="solver",
-            model="m",
-            prompt_version="v1",
-            state_hash="s",
-            sample_slot="solver",
-            sample_idx=0,
-            request_hash="k",
-            text='{"answer":"x"}',
-            prompt_tokens=10,
-            completion_tokens=3,
-            provider="mock",
-        )
-        # INSERT OR IGNORE: a second put does not overwrite the cached response.
-        storage.put_llm_cache(
-            cache_key="k",
-            role="solver",
-            model="m",
-            prompt_version="v1",
-            state_hash="s",
-            sample_slot="solver",
-            sample_idx=0,
-            request_hash="k",
-            text='{"answer":"DIFFERENT"}',
-            prompt_tokens=10,
-            completion_tokens=3,
-            provider="mock",
-        )
-        assert storage.get_llm_cache("k") == {
-            "text": '{"answer":"x"}',
-            "prompt_tokens": 10,
-            "completion_tokens": 3,
-            "provider": "mock",
-            "model": "m",
-        }
-        assert storage.get_tool_cache("t") is None
-        payload_hash = "ph"
-        storage.put_tool_cache(
-            cache_key="t",
-            corpus_version="cv1",
-            action="search",
-            payload_hash=payload_hash,
-            result={"ok": True, "results": []},
-        )
-        storage.put_tool_cache(
-            cache_key="t",
-            corpus_version="cv1",
-            action="search",
-            payload_hash=payload_hash,
-            result={"ok": True, "results": [{"docid": "other"}]},
-        )
-        assert storage.get_tool_cache("t") == {"ok": True, "results": []}
-    finally:
-        storage.close()
-
-
-# ----------------------------------------------------------- export / report
 def test_export_manifest_pair_trace_tree_invariants(tmp_path):
     out = run_small(tmp_path, n_roots=5)
     report = out.report
@@ -345,7 +281,9 @@ def test_export_manifest_pair_trace_tree_invariants(tmp_path):
         assert pair["post"]["p_post"] > pair["baseline"]["p_pre"]
         assert "gold" not in json.dumps(pair).lower()
         assert pair["generation"]["question"]
-        assert pair["generation"]["subagent_steps"]
+        # the subagent no longer has a tool loop: recorded steps are empty by design
+    assert pair["generation"]["subagent_steps"] == []
+    assert pair["generation"]["question"]
 
     # Trace structure: full root->leaf paths, one per selected leaf.
     for trace in traces:

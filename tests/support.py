@@ -63,8 +63,7 @@ def make_config(
             "require_projection_pass": False,
             "max_solver_samples": None,
             "max_labeling_usd": None,
-            "max_labeling_tokens": None,
-        },
+            "max_labeling_tokens": None},
         "sampling": {
             "K": 10,
             "N": 8,
@@ -79,15 +78,13 @@ def make_config(
             "B": 1200,
             "gate_mode": "strict",
             "m_depth_schedule": None,
-            "early_stop_infeasible": True,
-        },
+            "early_stop_infeasible": True},
         "dedup": {
             "exact": True,
             "near_duplicate": True,
             "near_dup_jaccard": 0.9,
             "max_pairs_per_root": 500,
-            "near_dup_shingle_size": 3,
-        },
+            "near_dup_shingle_size": 3},
         "models": {"default": {"provider": "mock", "model": "mock-70b"}},
         "llm": {
             "max_concurrency": 32,
@@ -96,14 +93,12 @@ def make_config(
             "tokens_per_minute": None,
             "format_retries": 1,
             "backoff_base_seconds": 0.01,
-            "backoff_max_seconds": 0.05,
-        },
+            "backoff_max_seconds": 0.05},
         "tokenizer": {"kind": "simple"},
         "tools": {"kind": "none"},
         "data": {"eval_fraction": 0.2, "split_salt": SPLIT_SALT},
         "cascade": {"mode": "off", "screen_min_p_pre": 0.25},
-        "projection": {"m_eff": 2.0, "dedup_retention": 1.0},
-    }
+        "projection": {"m_eff": 2.0, "dedup_retention": 1.0}}
     overrides = {
         "run": run,
         "sampling": sampling,
@@ -114,8 +109,7 @@ def make_config(
         "data": data,
         "tokenizer": tokenizer,
         "models": models,
-        "projection": projection,
-    }
+        "projection": projection}
     for key, override in overrides.items():
         raw[key] = _merge(raw[key], override)
     return LabelingConfig.model_validate(raw)
@@ -266,10 +260,8 @@ class MockOpenAIServer:
                                     "id": outer.model,
                                     "object": "model",
                                     "created": 0,
-                                    "owned_by": "mock",
-                                }
-                            ],
-                        },
+                                    "owned_by": "mock"}
+                            ]},
                     )
                     return
                 self._send_json(404, {"error": {"message": "not found"}})
@@ -288,8 +280,7 @@ class MockOpenAIServer:
                     outer.chat_requests.append(
                         {
                             "body": request,
-                            "authorization": self.headers.get("Authorization"),
-                        }
+                            "authorization": self.headers.get("Authorization")}
                     )
                     outer.active += 1
                     outer.max_active = max(outer.max_active, outer.active)
@@ -322,15 +313,12 @@ class MockOpenAIServer:
                                 {
                                     "index": 0,
                                     "message": {"role": "assistant", "content": outer.content},
-                                    "finish_reason": "stop",
-                                }
+                                    "finish_reason": "stop"}
                             ],
                             "usage": {
                                 "prompt_tokens": 6,
                                 "completion_tokens": 3,
-                                "total_tokens": 9,
-                            },
-                        },
+                                "total_tokens": 9}},
                     )
                 finally:
                     with outer.lock:

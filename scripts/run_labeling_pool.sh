@@ -10,9 +10,11 @@
 #
 # Environment:
 #   CONFIG   scientific config (default configs/browsecomp_strict.yaml)
-#   DEPLOY   optional deploy overlay (e.g. configs/deploy/8gpu.yaml)
+#   DEPLOY   optional deploy overlay (e.g. configs/deploy/8gpu.yaml,
+#            configs/deploy/routerai.yaml)
 #   RUN_DIR, DATA_DIR, SHARDS, MAX_ROOTS, FRESH=1, MODEL_ID, VLLM_BASE_URLS
 #   VLLM_API_KEY (defaults to EMPTY for local vLLM)
+# Values passed in the environment override values from .env.
 #
 # Resume is the default.  Changing runtime settings (endpoints, workers,
 # concurrency, rate limits, timeouts, retries, operational caps,
@@ -24,10 +26,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ -f .env ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . ./.env
-  set +a
+  # Load .env as defaults: variables already set in the environment win.
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in export\ *) line="${line#export }" ;; esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+    if ! printenv "$key" >/dev/null 2>&1; then
+      export "$key=$val"
+    fi
+  done < .env
 fi
 
 PY="${PYTHON:-.venv/bin/python}"

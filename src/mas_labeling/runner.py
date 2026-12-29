@@ -34,6 +34,7 @@ from .config import (
 from .corpus import SQLiteCorpus
 from .data import load_prepared_dataset
 from .engine import LabelingEngine
+from .partition import load_partition
 from .export import export_run
 from .llm import MockLLM
 from .projection import projection_from_config
@@ -265,6 +266,21 @@ def run_pipeline(
     roots, golds, split_manifest = load_prepared_dataset(data_dir)
     _validate_dataset_against_config(config, split_manifest)
 
+    partition = None
+    if config.data.qrels_dir:
+        qrels_path = Path(config.data.qrels_dir)
+        missing = [
+            name
+            for name in ("qrel_golds.txt", "qrel_evidence.txt")
+            if not (qrels_path / name).is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                f"data.qrels_dir={qrels_path} is missing {', '.join(missing)}; "
+                "role document routing needs both qrel files"
+            )
+        partition = load_partition(config.data.qrels_dir)
+
     db_path = run_dir / "labeling.sqlite3"
     export_dir = run_dir / "export"
     report_json = run_dir / "report.json"
@@ -281,6 +297,7 @@ def run_pipeline(
     tokenizer = build_tokenizer(config.tokenizer)
     corpus: SQLiteCorpus | None = None
     corpus_version: str | None = None
+    corpus_path: Path | None = None
     if config.tools.kind == "sqlite":
         assert config.tools.db_path is not None
         corpus_path = Path(config.tools.db_path)
@@ -394,6 +411,7 @@ def run_pipeline(
             run_id=run_id,
             cfg_hash=manifest["config_hash"],
             corpus_version=corpus_version,
+            partition=partition,
         )
         try:
             summary = asyncio.run(

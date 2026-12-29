@@ -127,8 +127,6 @@ def _aggregate_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "communication_tokens_selected": 0,
         "cache_hits": 0,
         "live_calls": 0,
-        "tool_cache_hits": 0,
-        "tool_cache_misses": 0,
         "low_baseline_nodes": 0,
     }
     for node in nodes:
@@ -152,8 +150,6 @@ def _aggregate_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
             "communication_tokens_selected",
             "cache_hits",
             "live_calls",
-            "tool_cache_hits",
-            "tool_cache_misses",
         ):
             total[key] += int(stats.get(key, 0) or 0)
     return total

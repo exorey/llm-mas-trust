@@ -3,19 +3,17 @@
 Subcommands:
   prepare-mock         create a deterministic synthetic frozen dataset + corpus DB
   prepare-browsecomp   download/decrypt the official 830 BrowseComp-Plus questions
-  build-corpus         build the SQLite FTS5 corpus DB (JSONL or BrowseComp-Plus)
+  build-corpus         build the SQLite corpus document DB (JSONL or BrowseComp-Plus)
   project              yield/cost projection table and feasibility gate
   run                  run or resume strict labeling (export + report by default)
   export               re-export and rebuild the report for an existing run
   sft                  build streaming orchestrator/subagent SFT role examples
-  eval                 run the held-out 7x5 trust evaluation matrix
   status               read-only status of a labeling run
   check-endpoints      preflight vLLM/OpenAI-compatible replica health and model names
 """
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 from pathlib import Path
@@ -27,20 +25,15 @@ from .browsecomp import (
     prepare_browsecomp_dataset,
 )
 from .config import LabelingConfig, load_config
-from .corpus import build_corpus_db
+from .corpus import SQLiteCorpus, build_corpus_db
 from .data import (
     generate_mock_dataset,
     load_prepared_dataset,
     normalize_root_query,
 )
-from .eval import (
-    eval_config_hash,
-    load_eval_config,
-    run_eval,
-)
-from .eval.conditions import derive_mock_evidence_map, write_mock_eval_evidence_mapping
 from .export import open_readonly
 from .llm import check_config_endpoints
+from .partition import load_partition
 from .projection import projection_from_config
 from .runner import export_and_report, run_pipeline
 from .sft import (
@@ -53,6 +46,15 @@ from .utils import atomic_write_json, sha256_json, sha256_text, utc_now
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, default=str))
+
+
+def _portable_path(path: Path) -> str:
+    """Relative path when inside the working directory, bare name otherwise."""
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return resolved.name
 
 
 def _cmd_prepare_mock(args: argparse.Namespace) -> int:
@@ -79,7 +81,7 @@ def _cmd_prepare_mock(args: argparse.Namespace) -> int:
         "schema_version": 1,
         "source": {"provider": "mock", "roots": args.roots},
         "documents": corpus_info["documents"],
-        "db_path": str(db_path.resolve()),
+        "db_path": _portable_path(db_path),
         "size_bytes": corpus_info["size_bytes"],
         "corpus_version": corpus_version,
         "built_at": utc_now(),
@@ -87,7 +89,6 @@ def _cmd_prepare_mock(args: argparse.Namespace) -> int:
     atomic_write_json(Path(str(db_path) + ".manifest.json"), corpus_manifest)
     roots, golds, _ = load_prepared_dataset(out)
     eval_roots = [r for r in roots if r.get("split") == "eval"]
-    evidence_path = write_mock_eval_evidence_mapping(out, eval_roots)
     summary = {
         "data_dir": str(out),
         "roots_total": manifest["roots_total"],
@@ -98,7 +99,6 @@ def _cmd_prepare_mock(args: argparse.Namespace) -> int:
         "corpus": corpus_info,
         "corpus_db": str(db_path),
         "corpus_version": corpus_version,
-        "eval_evidence": str(evidence_path),
         "roots_file": str(out / "roots.jsonl"),
         "gold_file": str(out / "gold.jsonl"),
     }
@@ -327,6 +327,41 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sft_role_context(args: argparse.Namespace, export_dir: Path) -> tuple[dict | None, Any, int]:
+    """Resolve the role documents context (qrels partition, corpus, window) for SFT.
+
+    The SFT role examples carry the same documents as the labeling prompts:
+    evidence-only texts for the orchestrator, gold texts plus whole negative
+    texts up to the context window for the subagent. Paths come from explicit
+    flags or from the run's recorded config in labeling.sqlite3.
+    """
+    run_dir = Path(args.run_dir) if args.run_dir else export_dir.parent
+    qrels_dir = args.qrels_dir
+    corpus_db = args.corpus_db
+    budget = 24000
+    db_path = run_dir / "labeling.sqlite3"
+    if db_path.exists() and (not qrels_dir or not corpus_db):
+        try:
+            with open_readonly(db_path) as conn:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='run_manifest'"
+                ).fetchone()
+            if row:
+                cfg = json.loads(row["value"]).get("config") or {}
+                qrels_dir = qrels_dir or (cfg.get("data") or {}).get("qrels_dir")
+                corpus_db = corpus_db or (cfg.get("tools") or {}).get("db_path")
+                budget = int((cfg.get("run") or {}).get("context_max_tokens") or budget)
+        except Exception:
+            pass
+    partition = None
+    if qrels_dir and Path(qrels_dir).exists():
+        partition = load_partition(qrels_dir)
+    corpus = None
+    if corpus_db and Path(corpus_db).exists():
+        corpus = SQLiteCorpus(corpus_db)
+    return partition, corpus, budget
+
+
 def _cmd_sft(args: argparse.Namespace) -> int:
     if args.validate_only:
         if not args.out_dir:
@@ -336,7 +371,19 @@ def _cmd_sft(args: argparse.Namespace) -> int:
         return 0
     export_dir = Path(args.export_dir) if args.export_dir else Path(args.run_dir) / "export"
     out_dir = Path(args.out_dir) if args.out_dir else Path(args.run_dir) / "sft"
-    manifest = build_sft_role_examples(export_dir, out_dir, shard_count=args.shards)
+    partition, corpus, budget = _sft_role_context(args, export_dir)
+    try:
+        manifest = build_sft_role_examples(
+            export_dir,
+            out_dir,
+            shard_count=args.shards,
+            partition=partition,
+            corpus=corpus,
+            context_budget_tokens=budget,
+        )
+    finally:
+        if corpus is not None:
+            corpus.close()
     if args.validate:
         validation = validate_sft_dataset(out_dir)
         manifest = {**manifest, "validation": validation}
@@ -350,43 +397,6 @@ def _cmd_sft(args: argparse.Namespace) -> int:
             f"by_role={c['by_role']} total_tokens={c['total_tokens']}"
         )
         print(f"  manifest: {out_dir / 'sft_manifest.json'}")
-    return 0
-
-
-def _cmd_eval(args: argparse.Namespace) -> int:
-    config = load_eval_config(args.config)
-    result = asyncio.run(
-        run_eval(
-            config,
-            data_dir=args.data_dir,
-            out_dir=args.out_dir,
-            max_roots=args.max_roots,
-            run_id=args.run_id,
-            progress=args.progress,
-        )
-    )
-    if args.json:
-        _print_json(
-            {
-                "out_dir": result["out_dir"],
-                "manifest_path": result["manifest_path"],
-                "report_json": result["report_json"],
-                "report_md": result["report_md"],
-                "counts": result["manifest"]["counts"],
-                "config_hash": result["manifest"]["config_hash"],
-                "n_configs": result["report"]["n_configs"],
-            }
-        )
-    else:
-        rep = result["report"]
-        print(f"eval report: {result['report_md']}")
-        print(f"configs={rep['n_configs']} episodes={rep['n_episodes']}")
-        for method, summary in rep["by_method"].items():
-            print(
-                f"  {method:18s} acc={summary['correct_rate']:.3f} overtrust={summary['overtrust_rate']:.3f} "
-                f"undertrust={summary['undertrust_rate']:.3f} rounds={summary['mean_rounds']:.2f} "
-                f"format={summary['format_valid_rate']:.3f}"
-            )
     return 0
 
 
@@ -491,7 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_prepare_browsecomp)
 
-    p = sub.add_parser("build-corpus", help="build SQLite FTS5 corpus DB")
+    p = sub.add_parser("build-corpus", help="build SQLite corpus document DB")
     p.add_argument("--out", required=True)
     p.add_argument("--jsonl", default=None)
     p.add_argument("--browsecomp", action="store_true")
@@ -540,20 +550,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-dir", default=None)
     p.add_argument("--out-dir", default=None)
     p.add_argument("--shards", type=int, default=1)
+    p.add_argument("--qrels-dir", default=None)
+    p.add_argument("--corpus-db", default=None)
     p.add_argument("--validate-only", action="store_true")
     p.add_argument("--validate", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_sft)
 
-    p = sub.add_parser("eval", help="run held-out evaluation matrix")
-    p.add_argument("--config", required=True)
-    p.add_argument("--data-dir", default=None)
-    p.add_argument("--out-dir", default=None)
-    p.add_argument("--max-roots", type=int, default=None)
-    p.add_argument("--run-id", default=None)
-    p.add_argument("--progress", action="store_true")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=_cmd_eval)
+
 
     p = sub.add_parser("status", help="read-only labeling run status")
     p.add_argument("--run-dir", required=True)

@@ -120,8 +120,6 @@ def build_report(
         comm_selected = 0
         cache_hits = 0
         live_calls = 0
-        tool_cache_hits = 0
-        tool_cache_misses = 0
         candidates_evaluated_total = 0
         candidates_passed_total = 0
         selected_candidates_total = 0
@@ -181,10 +179,9 @@ def build_report(
             solver_samples_nodes += int(stats.get("solver_samples_used", 0) or 0)
             comm_generated += int(stats.get("communication_tokens_generated", 0) or 0)
             comm_selected += int(stats.get("communication_tokens_selected", 0) or 0)
+
             cache_hits += int(stats.get("cache_hits", 0) or 0)
             live_calls += int(stats.get("live_calls", 0) or 0)
-            tool_cache_hits += int(stats.get("tool_cache_hits", 0) or 0)
-            tool_cache_misses += int(stats.get("tool_cache_misses", 0) or 0)
             if mirror != pairs_here:
                 raise RuntimeError(
                     f"node {result.get('node_id')} has M={mirror} but {pairs_here} sft_pairs"
@@ -261,7 +258,6 @@ def build_report(
             for r in role_rows
         }
         cache_entries = int(conn.execute("SELECT COUNT(*) AS c FROM llm_cache").fetchone()["c"])
-        tool_cache_entries = int(conn.execute("SELECT COUNT(*) AS c FROM tool_cache").fetchone()["c"])
         dead_letters = int(
             conn.execute("SELECT COUNT(*) AS c FROM dead_letters WHERE resolved=0").fetchone()["c"]
         )
@@ -413,17 +409,13 @@ def build_report(
                 "generation_input_tokens": int(gen_usage["input_tokens"]),
                 "generation_output_tokens": int(gen_usage["output_tokens"]),
                 "generation_cost_usd": float(gen_usage["cost_usd"]),
-                "tool_cache_hits": tool_cache_hits,
-                "tool_cache_misses": tool_cache_misses,
                 "note": (
                     "Question+answer tokens only for the communication metric; solver and "
-                    "tool-call tokens excluded there. All live LLM calls are costed under "
                     "labeling_cost/usage."
                 ),
             },
             "cache": {
                 "llm_cache_entries": cache_entries,
-                "tool_cache_entries": tool_cache_entries,
                 "node_cache_hits": cache_hits,
                 "node_live_calls": live_calls,
                 "cache_hit_rate": (cache_hits / total_lookups) if total_lookups else None,
@@ -532,7 +524,6 @@ def render_report_markdown(report: dict[str, Any]) -> str:
         f"- judge: calls={report['labeling_cost']['judge_calls']}, input={report['labeling_cost']['judge_input_tokens']}, output={report['labeling_cost']['judge_output_tokens']}, tokens={report['labeling_cost']['judge_tokens']}, USD={report['labeling_cost']['judge_usd']:.6f}",
         f"- candidate generation: calls={report['communication_overhead']['orchestrator_calls'] + report['communication_overhead']['subagent_calls']}, input={report['communication_overhead']['generation_input_tokens']}, output={report['communication_overhead']['generation_output_tokens']}, USD={report['communication_overhead']['generation_cost_usd']:.6f}",
         f"- communication question+answer tokens: selected={report['communication_overhead']['selected_question_answer_tokens']}, generated={report['communication_overhead']['generated_candidate_question_answer_tokens']}",
-        f"- tool cache: hits={report['communication_overhead']['tool_cache_hits']}, misses={report['communication_overhead']['tool_cache_misses']}",
         "",
         "Definitions: n_pairs is the target KPI (verified Q→A pairs); n_traces counts full root→leaf paths and is reported separately.",
         "",

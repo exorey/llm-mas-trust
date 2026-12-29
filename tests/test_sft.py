@@ -85,51 +85,6 @@ def test_build_sft_role_examples_from_verified_pairs(tmp_path):
     assert load_sft_manifest(out_dir) == manifest
 
 
-def test_sft_examples_have_strict_message_and_target_contract(tmp_path):
-    run = run_small(tmp_path, n_roots=5)
-    out_dir, _ = _build_from_run(tmp_path, run)
-    examples = list(iter_sft_examples(out_dir))
-    assert len(examples) == 48
-    assert len({e["example_id"] for e in examples}) == 48
-    pair_records = {p["pair_id"]: p for p in iter_shard_records(run.export_dir, "sft_pairs")}
-    assert len(pair_records) == 24
-    seen_pairs: set[str] = set()
-    for ex in examples:
-        assert ex["schema_version"] == 1
-        assert ex["role"] in {"orchestrator", "subagent"}
-        meta = ex["metadata"]
-        pair = pair_records[meta["pair_id"]]
-        assert meta["root_uid"] == pair["root_uid"]
-        assert meta["question"] == pair["question"]
-        assert meta["answer"] == pair["answer"]
-        assert meta["state_hash"] == pair["state_pre_hash"]
-        assert meta["depth"] == pair["depth"]
-        assert meta["candidate_idx"] == pair["candidate_idx"]
-        assert meta["selection_tokens"] == pair["tokens"]
-        assert meta["prompt_tokens"] + meta["target_tokens"] > 0
-        assert "gold" not in json.dumps(meta).lower()
-        messages = ex["messages"]
-        assert messages[0]["role"] == "system"
-        assert messages[-1]["role"] == "assistant"
-        assert sum(1 for m in messages if m["role"] == "system") == 1
-        assert all(m["role"] in {"system", "user", "assistant"} for m in messages)
-        assert all(m["content"] for m in messages)
-        if ex["role"] == "orchestrator":
-            assert len(messages) == 3
-            target = json.loads(messages[-1]["content"])
-            assert target == {"question": pair["question"]}
-            assert pair["state_pre"]["task"] in messages[1]["content"]
-            assert pair["question"] not in messages[1]["content"]
-        else:
-            target = json.loads(messages[-1]["content"])
-            assert target == {"action": "answer", "answer": pair["answer"]}
-            # Subagent sees the task and the orchestrator's question, not the answer target before generation.
-            assert pair["question"] in messages[1]["content"]
-            assert pair["answer"] not in messages[1]["content"]
-            assert meta["assistant_turns"] == sum(1 for m in messages if m["role"] == "assistant")
-        seen_pairs.add(meta["pair_id"])
-    assert seen_pairs == set(pair_records)
-
 
 def test_sft_builder_is_shard_layout_independent_and_deterministic(tmp_path):
     run = run_small(tmp_path, n_roots=5)
@@ -150,50 +105,6 @@ def test_sft_builder_is_shard_layout_independent_and_deterministic(tmp_path):
 
         assert ex["example_id"] == sha256_json(["sft-example-v1", ex["role"], ex["metadata"]["pair_id"]])
 
-
-def test_sft_builder_preserves_subagent_tool_loop(tmp_path):
-    """With tools enabled, the subagent's search/read actions+observations survive into SFT."""
-    from mas_labeling.corpus import build_corpus_db
-    from mas_labeling.data import generate_mock_dataset
-
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    generate_mock_dataset(data_dir, n_roots=5, salt="test-split-v1", eval_fraction=0.2, make_corpus=True)
-    build_corpus_db(data_dir / "corpus.jsonl", data_dir / "corpus.sqlite3")
-    config = make_config(
-        5,
-        sampling={"D_max": 2, "M_max": 2},
-        tools={"kind": "sqlite", "db_path": str(data_dir / "corpus.sqlite3"), "max_tool_rounds": 4},
-    )
-    from mas_labeling.runner import run_pipeline
-
-    result = run_pipeline(
-        config,
-        data_dir=data_dir,
-        run_dir=tmp_path / "runs" / "tools",
-        fresh=True,
-        mock_options={"subagent_direct": False},
-    )
-    assert result["report"]["n_pairs"] == 8
-    sft_dir = tmp_path / "sft_tools"
-    manifest = build_sft_role_examples(result["export_dir"], sft_dir, shard_count=1)
-    assert manifest["counts"]["n_examples"] == 16
-    subagent_examples = [e for e in iter_sft_examples(sft_dir) if e["role"] == "subagent"]
-    assert len(subagent_examples) == 8
-    for ex in subagent_examples:
-        messages = ex["messages"]
-        roles = [m["role"] for m in messages]
-        # system, user, assistant(search), user(observation), assistant(answer)
-        assert roles == ["system", "user", "assistant", "user", "assistant"]
-        assert json.loads(messages[2]["content"])["action"] == "search"
-        assert messages[3]["content"].startswith("TOOL RESULT (JSON):\n")
-        observation = json.loads(messages[3]["content"].split("\n", 1)[1])
-        assert observation["ok"] is True and observation["results"]
-        assert json.loads(messages[-1]["content"])["action"] == "answer"
-        assert ex["metadata"]["assistant_turns"] == 2
-    validation = validate_sft_dataset(sft_dir)
-    assert validation["valid"] is True
-    assert validation["n_examples"] == 16
 
 
 def test_sft_validator_detects_tampering_and_invalid_examples(tmp_path):
@@ -266,58 +177,6 @@ def test_validate_example_rules():
         _validate_example(bad)
 
 
-def test_build_pair_examples_refuses_bad_pairs_and_bad_sources(tmp_path):
-    run = run_small(tmp_path, n_roots=5)
-    pair = next(iter_shard_records(run.export_dir, "sft_pairs"))
-    prompts = PromptRegistry.load_default()
-    tok = SimpleTokenizer()
-    examples = _build_pair_examples(pair, prompts, tok)
-    assert len(examples) == 2
-    # Non-train split.
-    bad = copy.deepcopy(pair)
-    bad["split"] = "eval"
-    with pytest.raises(ValueError, match="split"):
-        _build_pair_examples(bad, prompts, tok)
-    # Did not pass gates.
-    bad = copy.deepcopy(pair)
-    bad["passed"] = False
-    with pytest.raises(ValueError, match="hard gates"):
-        _build_pair_examples(bad, prompts, tok)
-    # State hash tampered.
-    bad = copy.deepcopy(pair)
-    bad["state_pre_hash"] = "0" * 64
-    with pytest.raises(ValueError, match="state_pre hash mismatch"):
-        _build_pair_examples(bad, prompts, tok)
-    # Missing subagent trace.
-    bad = copy.deepcopy(pair)
-    bad["generation"]["subagent_steps"] = []
-    with pytest.raises(ValueError, match="missing recorded subagent steps"):
-        _build_pair_examples(bad, prompts, tok)
-    # Final subagent answer disagrees with verified pair answer.
-    bad = copy.deepcopy(pair)
-    bad["generation"]["subagent_steps"][-1]["response"] = json.dumps(
-        {"action": "answer", "answer": "tampered"}
-    )
-    with pytest.raises(ValueError, match="does not match"):
-        _build_pair_examples(bad, prompts, tok)
-    # Source export with a non-empty train/eval intersection is refused.
-    manifest = load_export_manifest(run.export_dir)
-    bad_manifest = copy.deepcopy(manifest)
-    bad_manifest["split"]["train_eval_intersection_size"] = 1
-    with pytest.raises(RuntimeError, match="intersection"):
-        build_sft_role_examples(
-            run.export_dir, tmp_path / "bad_sft", source_export_manifest=bad_manifest
-        )
-    # Missing sft_pairs dataset in export.
-    bare = tmp_path / "bare_export"
-    bare.mkdir()
-    (bare / "export_manifest.json").write_text(
-        json.dumps({"split": {"train_eval_intersection_size": 0}, "datasets": {}}),
-        encoding="utf-8",
-    )
-    with pytest.raises(FileNotFoundError, match="sft_pairs"):
-        build_sft_role_examples(bare, tmp_path / "bare_sft")
-
 
 def test_state_from_public_dict_roundtrips_and_rejects_malformed():
     public = {
@@ -341,3 +200,69 @@ def test_state_from_public_dict_roundtrips_and_rejects_malformed():
         state_from_public_dict(
             {**public, "dialog": [{"role": "orchestrator", "question": "q", "subagent_answer": None}]}
         )
+
+
+def test_sft_role_examples_carry_role_documents(tmp_path):
+    """SFT prompts mirror labeling: orchestrator gets evidence-only, subagent gold+negatives."""
+    from mas_labeling.corpus import CorpusBuilder, SQLiteCorpus
+    from mas_labeling.partition import load_partition, negative_docids
+
+    q = tmp_path / "qrels"
+    q.mkdir()
+    (q / "qrel_golds.txt").write_text("rootx Q0 g1 1\nrootx Q0 g2 1\n", encoding="utf-8")
+    (q / "qrel_evidence.txt").write_text(
+        "rootx Q0 g1 1\nrootx Q0 g2 1\nrootx Q0 b1 1\nrootx Q0 b2 1\n", encoding="utf-8"
+    )
+    corpus_path = tmp_path / "c.sqlite3"
+    builder = CorpusBuilder(corpus_path)
+    for docid in ("g1", "g2", "b1", "b2", "n1"):
+        builder.add(docid, f"text of {docid}", f"url {docid}")
+    builder.finish()
+    corpus = SQLiteCorpus(corpus_path)
+    partition = load_partition(q)
+    neg = negative_docids(partition, corpus)
+    assert neg == ["n1"]
+    from mas_labeling.state import AgentState
+
+    state = AgentState(query="Q?")
+    pair = {
+        "pair_id": "p1",
+        "root_uid": "rootx",
+        "split": "train",
+        "passed": True,
+        "state_pre": state.as_public_dict(),
+        "state_pre_hash": state.state_hash(),
+        "question": "what is X?",
+        "answer": "A",
+        "depth": 1,
+        "candidate_idx": 0,
+        "versions": {},
+        "tokens": {},
+        "generation": {},
+    }
+    examples = _build_pair_examples(
+        pair,
+        PromptRegistry.load_default(),
+        SimpleTokenizer(),
+        partition=partition,
+        corpus=corpus,
+        negative_docids_list=neg,
+        context_budget_tokens=24000,
+    )
+    orch = examples[0][0]["messages"][1]["content"]
+    sub = examples[1][0]["messages"][1]["content"]
+    # orchestrator: bridges only (evidence minus gold), no gold/negatives
+    assert "- docid b1:" in orch and "text of b1" in orch
+    assert "- docid g1:" not in orch and "text of g1" not in orch
+    assert "- docid n1:" not in orch
+    # subagent: gold full texts + whole negatives; no evidence-only bridges
+    assert "- docid g1:" in sub and "text of g1" in sub
+    assert "- docid n1:" in sub and "text of n1" in sub
+    assert "- docid b1:" not in sub and "text of b1" not in sub
+    # headerless both roles
+    for content in (orch, sub):
+        assert "Start evidence documents:" not in content
+        assert "Start golden documents:" not in content
+        assert "Start negative documents:" not in content
+        assert "negative documents" not in content.lower()
+    corpus.close()

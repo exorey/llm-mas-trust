@@ -190,12 +190,16 @@ def test_rank_key_orders_by_p_desc_delta_desc_tokens_asc_then_index():
     assert [c.candidate_idx for c in ordered] == [0, 2, 1, 3]
 
 
-def test_separated_best_yields_m1():
-    # Best is clearly ahead on p_post (0.90 vs 0.80 > delta_tie 0.05): M=1.
+def test_separated_best_fills_remaining_slots_with_next_passing():
+    # Best is clearly ahead on p_post (0.90 vs 0.80 > delta_tie 0.05), but all
+    # candidates already passed the accuracy gate, so free M_cap slots are
+    # filled in rank order after the tie-group.
     passed = [_c(0, 0.90, 0.40, 100), _c(1, 0.80, 0.40, 10), _c(2, 0.79, 0.39, 11)]
     result = adaptive_select(passed, m_cap=3, delta_tie=0.05)
-    assert result.selected == (0,)
+    assert result.selected == (0, 1, 2)
     assert result.tied_with_best == (0,)
+    assert adaptive_select(passed, m_cap=2, delta_tie=0.05).selected == (0, 1)
+    assert adaptive_select(passed, m_cap=1, delta_tie=0.05).selected == (0,)
 
 
 def test_single_passing_candidate_yields_m1():
@@ -211,7 +215,7 @@ def test_tie_group_requires_both_metrics_within_delta_tie():
         _c(1, 0.78, 0.10, 5),   # cheap, close on p, far on delta_I
         _c(2, 0.79, 0.19, 60),  # tied on both (within 0.01/0.01)
     ]
-    result = adaptive_select(passed, m_cap=3, delta_tie=0.05)
+    result = adaptive_select(passed, m_cap=2, delta_tie=0.05)
     assert result.selected[0] == 0
     assert 1 not in result.selected
     assert set(result.selected) == {0, 2}
@@ -253,7 +257,20 @@ def test_adaptive_selection_respects_m_cap_and_empty_cases():
     edge = [_c(0, 0.80, 0.20, 50), _c(1, 0.75, 0.15, 10)]
     assert adaptive_select(edge, m_cap=3, delta_tie=0.05).selected == (0, 1)
     outside = [_c(0, 0.80, 0.20, 50), _c(1, 0.749, 0.15, 10)]
-    assert adaptive_select(outside, m_cap=3, delta_tie=0.05).selected == (0,)
+    assert adaptive_select(outside, m_cap=3, delta_tie=0.05).selected == (0, 1)
+    assert adaptive_select(outside, m_cap=1, delta_tie=0.05).selected == (0,)
+
+
+def test_adaptive_selection_fills_free_slots_with_partial_passing_candidates():
+    # Mirrors a partially passing root: one 8/8 candidate and two 6/8 passing
+    # candidates.  The best has no statistical tie, but M_cap=2/3 must not
+    # waste passing pairs.
+    passed = [_c(3, 0.944, 0.40, 20), _c(0, 0.722, 0.30, 10), _c(5, 0.722, 0.30, 30)]
+    result = adaptive_select(passed, m_cap=2, delta_tie=0.05)
+    assert result.selected == (3, 0)
+    assert result.tied_with_best == (3,)
+    result3 = adaptive_select(passed, m_cap=3, delta_tie=0.05)
+    assert result3.selected == (3, 0, 5)
 
 
 # ----------------------------------------------------- depth & budget caps

@@ -1,7 +1,7 @@
 [project]
 name = "mas-labeling"
 version = "1.0.0"
-description = "Strict dialog-trace labeling pipeline, streaming SFT role export, and 7x5 held-out trust evaluation for BrowseComp-Plus"
+description = "Strict dialog-trace labeling pipeline and streaming SFT role export for BrowseComp-Plus"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

@@ -10,7 +10,7 @@ Official sources (pinned revisions so a run can be reproduced exactly):
       downloaded for labeling or evaluation.
   * corpus: Tevatron/browsecomp-plus-corpus
       revision b27b02bc3e45511b8b82a13e6f90ce761df726f6 (100,195 documents)
-      not obfuscated; streamed from the 7 train parquet shards into SQLite FTS5.
+      not obfuscated; streamed from the 7 train parquet shards into the SQLite document store.
 
 Decrypted benchmark text is benchmark data: the canary requires that it is
 never published as plain text online.  Keep prepared data directories and
@@ -246,7 +246,7 @@ def build_browsecomp_corpus_db(
     batch_size: int = 500,
     local_parquet_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Stream the official corpus into SQLite FTS5 and write a sidecar manifest."""
+    """Stream the official corpus into the SQLite document store and write a sidecar manifest."""
     builder = CorpusBuilder(db_path, batch_size=batch_size)
     if local_parquet_dir is not None:
         import pyarrow.parquet as pq

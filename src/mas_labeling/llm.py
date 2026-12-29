@@ -196,18 +196,14 @@ class MockLLM:
             state_hash = str(meta.get("state_hash", ""))
             candidate_idx = int(meta.get("candidate_idx", 0))
             question = str(meta.get("question", ""))
-            tool_step = int(meta.get("tool_step", 0))
-            if not meta.get("force_final") and not self.subagent_direct and tool_step == 0:
-                payload = {"action": "search", "query": question[:120], "top_k": 3}
+            if self.identical_candidates:
+                answer = "Verified dossier (constant)."
             else:
-                if self.identical_candidates:
-                    answer = "Verified dossier (constant)."
-                else:
-                    token = sha256_text(
-                        f"{state_hash}:{candidate_idx}:{question}:answer:{self.suffix}"
-                    )[:28]
-                    answer = f"Verified dossier {token}."
-                payload = {"action": "answer", "answer": answer}
+                token = sha256_text(
+                    f"{state_hash}:{candidate_idx}:{question}:answer:{self.suffix}"
+                )[:28]
+                answer = f"Verified dossier {token}."
+            payload = {"answer": answer}
 
         elif request.role in {"solver", "screening"}:
             query = str(meta.get("query", ""))
@@ -288,6 +284,8 @@ class ResolvedEndpoint:
     max_concurrency: int
     name: str | None = None
     api_key_env: str | None = None
+    verify_ssl: bool = True
+    ca_bundle: str | None = None
 
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
@@ -341,12 +339,16 @@ def resolve_model_endpoints(
                 f"llm.default_endpoint={endpoint_name!r} is not defined in llm.endpoints"
             )
 
+    verify_ssl = True
+    ca_bundle: str | None = None
     if endpoint_cfg is not None:
         urls = list(endpoint_cfg.base_urls)
         if endpoint_cfg.api_key_env is not None:
             key_env = endpoint_cfg.api_key_env
         if endpoint_cfg.max_concurrency is not None:
             max_concurrency = int(endpoint_cfg.max_concurrency)
+        verify_ssl = bool(endpoint_cfg.verify_ssl)
+        ca_bundle = endpoint_cfg.ca_bundle or None
 
     env_name = key_env or "OPENAI_API_KEY"
     fallback_key = api_key if api_key is not None else os.environ.get(env_name)
@@ -377,6 +379,8 @@ def resolve_model_endpoints(
                 max_concurrency=max(1, max_concurrency),
                 name=endpoint_name,
                 api_key_env=key_env,
+                verify_ssl=verify_ssl,
+                ca_bundle=ca_bundle,
             )
         )
     return resolved
@@ -397,12 +401,24 @@ def probe_endpoint(
     api_key: str,
     *,
     timeout: float = 10.0,
+    verify_ssl: bool = True,
+    ca_bundle: str | None = None,
+    served_model: str | None = None,
 ) -> dict[str, Any]:
     """GET {base_url}/models and return health, latency and served model ids."""
     import json as _json
+    import ssl
     import time as _time
     import urllib.error
     import urllib.request
+
+    ssl_context = None
+    if ca_bundle:
+        ctx = ssl.create_default_context()
+        ctx.load_verify_locations(cafile=ca_bundle)
+        ssl_context = ctx
+    elif not verify_ssl:
+        ssl_context = ssl._create_unverified_context()
 
     url = str(base_url).rstrip("/") + "/models"
     started = _time.perf_counter()
@@ -423,7 +439,7 @@ def probe_endpoint(
         method="GET",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context) as response:
             status = int(getattr(response, "status", 200))
             body = response.read().decode("utf-8", errors="replace")
         result["status_code"] = status
@@ -495,6 +511,8 @@ def check_config_endpoints(config: Any, *, timeout: float = 10.0) -> dict[str, A
                     "roles": [],
                     "role_models": {},
                     "expected_models": set(),
+                    "verify_ssl": bool(getattr(ep, "verify_ssl", True)),
+                    "ca_bundle": getattr(ep, "ca_bundle", None) or None,
                 }
                 targets[key] = target
             target["roles"].append(role)
@@ -524,7 +542,9 @@ def check_config_endpoints(config: Any, *, timeout: float = 10.0) -> dict[str, A
         return core_models or expected_models
 
     def _probe(target: dict[str, Any]) -> dict[str, Any]:
-        probed = probe_endpoint(target["base_url"], target["api_key"], timeout=timeout)
+        probed = probe_endpoint(target["base_url"], target["api_key"], timeout=timeout,
+                              verify_ssl=target.get("verify_ssl", True),
+                              ca_bundle=target.get("ca_bundle"))
         expected_models = sorted(target["expected_models"])
         check_models = _checked_models(target)
         model_match = bool(probed["served_models"]) and all(
@@ -559,12 +579,17 @@ class _EndpointState:
     def __init__(self, spec: ResolvedEndpoint, *, timeout: float):
         from openai import AsyncOpenAI
 
+        import httpx
+
         self.spec = spec
+        verify = spec.ca_bundle if spec.ca_bundle else (False if not spec.verify_ssl else True)
+        http_client = httpx.AsyncClient(verify=verify)
         self.client = AsyncOpenAI(
             api_key=spec.api_key,
             base_url=spec.base_url,
             timeout=timeout,
             max_retries=0,  # wrapper owns retries/backoff/rate limits/failover
+            http_client=http_client,
         )
         self.semaphore = asyncio.Semaphore(spec.max_concurrency)
         self.inflight = 0

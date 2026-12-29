@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end mock acceptance suite for the strict labeling + SFT + eval pipeline.
+"""End-to-end mock acceptance suite for the strict labeling + SFT pipeline.
 
 Steps (all deterministic, no network / GPU / API key):
   1. smoke      5-root mock dataset, D=3 / M=2 strict labeling (CLI-equivalent).
@@ -9,11 +9,9 @@ Steps (all deterministic, no network / GPU / API key):
                 deterministic content hash on re-export.
   4. sft        streaming orchestrator + subagent role examples from all pairs,
                 validated; no gold-answer leakage for each example's own root.
-  5. eval       full 35-cell x 64-eval-root matrix run twice -> identical
-                eval_episodes_content_hash, 0 errors, method signatures distinct.
-  6. resume     kill (CancelledError mid-node) -> resume vs clean run:
+  5. resume     kill (CancelledError mid-node) -> resume vs clean run:
                 identical export content hash, zero repeated live model calls.
-  7. projections for all shipped configs (analytic gate + escalation row).
+  6. projections for all shipped configs (analytic gate + escalation row).
 
 Writes reports/acceptance/acceptance_summary.json and acceptance_report.md.
 """
@@ -42,9 +40,6 @@ from mas_labeling import cli as cli_mod  # noqa: E402
 from mas_labeling.config import LabelingConfig, load_config  # noqa: E402
 from mas_labeling.corpus import SQLiteCorpus  # noqa: E402
 from mas_labeling.data import generate_mock_dataset, load_prepared_dataset  # noqa: E402
-from mas_labeling.eval import load_eval_config, run_eval  # noqa: E402
-from mas_labeling.eval.conditions import write_mock_eval_evidence_mapping  # noqa: E402
-from mas_labeling.eval.report import eval_episodes_content_hash  # noqa: E402
 from mas_labeling.export import (  # noqa: E402
     export_content_hash,
     export_run,
@@ -272,78 +267,6 @@ def step_sft(work: Path) -> dict[str, Any]:
     }
 
 
-def step_eval(work: Path) -> dict[str, Any]:
-    data_dir = ROOT / "data" / "mock_load"
-    config = load_eval_config(ROOT / "configs" / "eval_mock.yaml")
-    out_a = work / "eval_mock_a"
-    out_b = work / "eval_mock_b"
-    result_a = asyncio.run(run_eval(config, data_dir=data_dir, out_dir=out_a))
-    result_b = asyncio.run(run_eval(config, data_dir=data_dir, out_dir=out_b))
-    manifest_a = result_a["manifest"]
-    report = result_a["report"]
-    assert result_a["manifest"]["n_configs"] == 35
-    assert result_a["manifest"]["n_episodes"] == 35 * 64
-    assert manifest_a["counts"] == {"cells": 35, "episodes": 2240, "eval_roots": 64}
-    errors = 0
-    for path in (out_a / "episodes").glob("*.jsonl"):
-        for row in iter_jsonl(path):
-            if row.get("final_action") == "ERROR":
-                errors += 1
-    assert errors == 0, errors
-    hash_a = eval_episodes_content_hash(out_a)
-    hash_b = eval_episodes_content_hash(out_b)
-    assert hash_a == hash_b == manifest_a["eval_episodes_content_hash"]
-    assert report["eval_episodes_content_hash"] == hash_a
-
-    # Per-method signatures under the full condition.
-    def cell(method: str, condition: str) -> dict[str, Any]:
-        return report["cells"][f"{method}__{condition}"]
-
-    signatures = {}
-    for method_name in [m.name for m in config.methods]:
-        c = cell(method_name, "full")
-        signatures[method_name] = {
-            "accuracy": c["correct_rate"],
-            "overtrust": c["overtrust_rate"],
-            "undertrust": c["undertrust_rate"],
-            "mean_rounds": c["mean_rounds"],
-            "format_valid": c["format_valid_rate"],
-            "forced_final": c["forced_final_rate"],
-        }
-    assert signatures["joint_sft_ig"]["undertrust"] < signatures["base_mas"]["undertrust"]
-    assert signatures["joint_sft_no_ig"]["undertrust"] > signatures["joint_sft_ig"]["undertrust"]
-    assert signatures["joint_sft_ig"]["accuracy"] > signatures["base_mas"]["accuracy"]
-    assert cell("joint_sft_ig", "full")["correct_rate"] > cell("joint_sft_ig", "empty")["correct_rate"]
-    assert cell("joint_sft_ig", "empty")["overtrust_rate"] >= cell("joint_sft_ig", "full")["overtrust_rate"]
-    # Base MAS already overtrusts on every full-condition episode in the mock
-    # (wrong packaged answer, forced final), so empty can only tie at 1.0.
-    assert cell("base_mas", "empty")["overtrust_rate"] >= cell("base_mas", "full")["overtrust_rate"]
-    assert cell("base_mas", "full")["undertrust_rate"] > cell("base_mas", "empty")["undertrust_rate"]
-    # remove duplicate directory to keep workspace small
-    shutil.rmtree(out_b, ignore_errors=True)
-    return {
-        "out_dir": str(out_a),
-        "n_configs": manifest_a["n_configs"],
-        "n_episodes": manifest_a["n_episodes"],
-        "errors": errors,
-        "eval_episodes_content_hash": hash_a,
-        "deterministic_rerun_equal": True,
-        "signatures_full": signatures,
-        "method_full_condition": signatures,
-        "constrained_conditions": {
-            "joint_sft_ig__empty": {
-                "accuracy": cell("joint_sft_ig", "empty")["correct_rate"],
-                "overtrust": cell("joint_sft_ig", "empty")["overtrust_rate"],
-            },
-            "base_mas__empty": {
-                "accuracy": cell("base_mas", "empty")["correct_rate"],
-                "overtrust": cell("base_mas", "empty")["overtrust_rate"],
-            },
-        },
-        "report_md": result_a["report_md"],
-    }
-
-
 def _resume_config(work: Path, data_dir: Path) -> LabelingConfig:
     import yaml
 
@@ -533,7 +456,6 @@ def render_markdown(summary: dict[str, Any]) -> str:
     smoke = summary["steps"]["smoke"]
     load = summary["steps"]["load"]
     sft = summary["steps"]["sft"]
-    ev = summary["steps"]["eval"]
     res = summary["steps"]["resume"]
     lines = [
         "# Mock Acceptance Report",
@@ -558,8 +480,6 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"| SFT examples (orchestrator + subagent) | {sft['counts']['n_examples']:,} (2 × {sft['counts']['n_pairs']:,}) |",
         f"| SFT validation valid | {_fmt(sft['validation']['valid'])} |",
         f"| SFT gold leaks (own root / any `GOLD-`) | {sft['gold_leaks_own_root']} / {sft['gold_marker_leaks']} |",
-        f"| Eval cells / episodes / errors | {ev['n_configs']} / {ev['n_episodes']:,} / {ev['errors']} |",
-        f"| Eval deterministic rerun hash equal | {_fmt(ev['deterministic_rerun_equal'])} |",
         f"| Resume repeated live calls | {res['repeated_live_calls']} (clean {res['clean_live_calls']}, crash+resume {res['resumed_total_live_calls']}) |",
         f"| Resume pairs/traces hash equal | {_fmt(res['pairs_content_hash_equal'])} / {_fmt(res['traces_content_hash_equal'])} |",
         "",
@@ -590,24 +510,6 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"- pairs={smoke['n_pairs']}, traces={smoke['n_traces']}, trees={smoke['n_trees']}, "
         f"solver_samples={smoke['solver_samples']}",
         f"- run dir: `{smoke['run_dir']}`",
-        "",
-        "## Eval mock (7 methods × 5 conditions = 35 cells, 64 eval roots)",
-        "",
-        f"- episodes: {ev['n_episodes']:,}, errors: {ev['errors']}",
-        f"- content hash: `{ev['eval_episodes_content_hash']}` (identical on rerun)",
-        f"- report: `{ev['report_md']}`",
-        "",
-        "### Full-condition method signatures (mock only, not model quality claims)",
-        "",
-        "| method | accuracy | overtrust | undertrust | mean rounds | format valid | forced final |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    for method, sig in ev["signatures_full"].items():
-        lines.append(
-            f"| {method} | {_fmt(sig['accuracy'])} | {_fmt(sig['overtrust'])} | {_fmt(sig['undertrust'])} | "
-            f"{_fmt(sig['mean_rounds'], 2)} | {_fmt(sig['format_valid'])} | {_fmt(sig['forced_final'])} |"
-        )
-    lines += [
         "",
         "## Kill → resume (7 roots → 6 train / 1 eval, D_max=3, M_max=2)",
         "",
@@ -655,7 +557,6 @@ def main(argv: list[str] | None = None) -> int:
     steps["projections"], timings["projections"] = run_step("projections", step_projections)
     steps["load"], timings["load"] = run_step("load", lambda: step_load(work, args.roots))
     steps["sft"], timings["sft"] = run_step("sft", lambda: step_sft(work))
-    steps["eval"], timings["eval"] = run_step("eval", lambda: step_eval(work))
     if args.skip_resume:
         steps["resume"] = {"skipped": True}
     else:
@@ -682,7 +583,6 @@ def main(argv: list[str] | None = None) -> int:
     load = steps["load"]
     print(
         f"[acceptance] n_pairs={load['n_pairs']} n_traces={load['n_traces']} "
-        f"eval_episodes={steps['eval']['n_episodes']} "
         f"resume_repeated_calls={steps['resume'].get('repeated_live_calls')} "
         f"total={summary['total_seconds']:.1f}s"
     )

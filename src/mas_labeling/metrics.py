@@ -147,8 +147,12 @@ def adaptive_select(
 
     A candidate is tied with the best only when it is within delta_tie on BOTH
     p_post and delta_I.  The best candidate is always retained.  Remaining
-    slots are filled from the tie-group by lower communication cost, then by
-    p_post, delta_I, and stable candidate index.
+    slots are first filled from the tie-group by lower communication cost,
+    then by p_post, delta_I, and stable candidate index.  If the tie-group is
+    smaller than m_cap, remaining slots are filled with the next-best passing
+    candidates in rank_key order.  Every accepted candidate has already passed
+    the configured accuracy gate, so this uses free M_cap slots instead of
+    dropping eligible pairs on partially passing roots.
     """
     if m_cap < 1:
         return SelectionResult(selected=(), m_cap=0)
@@ -163,11 +167,15 @@ def adaptive_select(
         and (best.delta_i - c.delta_i) <= delta_tie + eps
     ]
     tied_tuple = tuple(c.candidate_idx for c in tied)
-    if len(tied) == 1 or m_cap == 1:
-        return SelectionResult(selected=(best.candidate_idx,), m_cap=m_cap, tied_with_best=tied_tuple)
-    rest = [c for c in tied if c.candidate_idx != best.candidate_idx]
-    rest.sort(key=lambda c: (c.tokens, -c.p_post, -c.delta_i, c.candidate_idx))
-    chosen = [best.candidate_idx, *[c.candidate_idx for c in rest[: max(0, m_cap - 1)]]]
+    chosen = [best.candidate_idx]
+    if m_cap > 1:
+        rest_tied = [c for c in tied if c.candidate_idx != best.candidate_idx]
+        rest_tied.sort(key=lambda c: (c.tokens, -c.p_post, -c.delta_i, c.candidate_idx))
+        chosen.extend(c.candidate_idx for c in rest_tied[: max(0, m_cap - 1)])
+    if len(chosen) < m_cap:
+        tied_ids = {c.candidate_idx for c in tied}
+        rest = [c for c in ordered if c.candidate_idx not in tied_ids]
+        chosen.extend(c.candidate_idx for c in rest[: m_cap - len(chosen)])
     return SelectionResult(selected=tuple(chosen), m_cap=m_cap, tied_with_best=tied_tuple)
 
 

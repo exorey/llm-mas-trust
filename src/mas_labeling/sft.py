@@ -1,17 +1,20 @@
 """Streaming SFT role-example export from verified labeling pairs.
 
-One verified pair (orchestrator question, packaged subagent answer) yields:
+One verified pair (orchestrator question, packaged subagent answer) yields
+two role examples, built from the same role prompts and the same role
+documents as the labeling run:
 
-  * one **orchestrator** example: the exact labeling prompt messages ->
-    assistant target ``{"question": ...}``;
-  * one **subagent** example: the exact labeling prompt plus the recorded
-    search/read tool loop (assistant actions and user tool observations) ->
-    assistant actions, ending with ``{"action": "answer", "answer": ...}``.
+  * orchestrator example: public task, dialogue and the root's evidence-only
+    document texts (evidence minus gold) -> assistant target
+    ``{"question": ...}``;
+  * subagent example: public task, dialogue, orchestrator question, the
+    root's gold document texts and the whole negative document texts that
+    fit the context window -> assistant target ``{"answer": ...}``.
 
-Ground truth never appears in these examples: only the public state, the
-orchestrator question, the subagent tool trace, and the subagent answer that
-was already exported as an SFT pair.  The builder is streaming and atomic,
-just like the labeling export, so it never holds the dataset in memory.
+No tools anywhere: one generation per role from the documents in context.
+Metadata never carries gold answers or doc id lists.  The builder is
+streaming and atomic, just like the labeling export, so it never holds the
+dataset in memory.
 """
 from __future__ import annotations
 
@@ -31,11 +34,10 @@ from .export import (
 )
 from .roles import (
     PromptRegistry,
-    action_text,
     orchestrator_messages,
     subagent_initial_messages,
-    subagent_observation_message,
 )
+from .partition import negative_docids, start_documents
 from .state import AgentState, Turn
 from .tokenizer import SimpleTokenizer, TokenCounter
 from .utils import atomic_write_json, canonical_json, sha256_json, sha256_text, utc_now
@@ -137,6 +139,7 @@ def _example_token_counts(
             "selection_tokens": dict(tokens),
             "prompt_tokens": prompt_tokens,
             "target_tokens": target_tokens,
+            "total_tokens": prompt_tokens + target_tokens,
             "assistant_turns": _assistant_turns(messages),
             "versions": versions,
         },
@@ -145,7 +148,14 @@ def _example_token_counts(
 
 
 def _build_pair_examples(
-    pair: dict[str, Any], prompts: PromptRegistry, tokenizer: TokenCounter
+    pair: dict[str, Any],
+    prompts: PromptRegistry,
+    tokenizer: TokenCounter,
+    *,
+    partition: dict[str, dict[str, set[str]]] | None = None,
+    corpus: Any = None,
+    negative_docids_list: list[str] | None = None,
+    context_budget_tokens: int = 24000,
 ) -> list[tuple[dict[str, Any], int, int]]:
     pair_id = str(pair.get("pair_id") or "")
     root_uid = str(pair.get("root_uid") or "")
@@ -158,16 +168,24 @@ def _build_pair_examples(
     state = state_from_public_dict(pair.get("state_pre") or {})
     if state.state_hash() != pair.get("state_pre_hash"):
         raise ValueError(f"pair {pair_id}: state_pre hash mismatch")
-    question = str(pair["question"])
-    answer = str(pair["answer"])
+    generation = pair.get("generation") or {}
+    question = str(pair.get("question") or generation.get("question") or "")
+    answer = str(pair.get("answer") or generation.get("answer") or "")
+    if not question.strip():
+        raise ValueError(f"pair {pair_id}: orchestrator question must be a non-empty string")
+    if not answer.strip():
+        raise ValueError(f"pair {pair_id}: verified answer must be a non-empty string")
     depth = int(pair["depth"])
     candidate_idx = int(pair["candidate_idx"])
     versions = pair.get("versions") or {}
     tokens = pair.get("tokens") or {}
 
-    # ---- orchestrator example
-    orch_messages = orchestrator_messages(state, candidate_idx, prompts)
-    orch_target = action_text({"question": question})
+    # ---- orchestrator example: public task + dialogue + evidence-only docs
+    orch_docs = start_documents(partition, corpus, root_uid, "orchestrator")
+    orch_messages = orchestrator_messages(state, prompts, evidence_documents=orch_docs or None)
+    import json as _json
+
+    orch_target = _json.dumps({"question": question}, ensure_ascii=False)
     orch_messages = [*orch_messages, {"role": "assistant", "content": orch_target}]
     orch_example, orch_prompt_tokens, orch_target_tokens = _example_token_counts(
         sha256_json(["sft-example-v1", "orchestrator", pair_id]),
@@ -185,30 +203,22 @@ def _build_pair_examples(
     )
     orch_example["metadata"]["root_uid"] = root_uid
 
-    # ---- subagent example (reconstruct the live tool-loop message list)
-    generation = pair.get("generation") or {}
-    steps = generation.get("subagent_steps") or []
-    if not steps:
-        raise ValueError(f"pair {pair_id}: missing recorded subagent steps")
-    sub_messages = subagent_initial_messages(state, question, prompts)
-    for step_index, step in enumerate(steps):
-        response_text = step.get("response")
-        if not isinstance(response_text, str) or not response_text.strip():
-            raise ValueError(f"pair {pair_id}: subagent step {step_index} has no response")
-        sub_messages.append({"role": "assistant", "content": response_text})
-        observation = step.get("observation")
-        if observation is not None:
-            sub_messages.append(subagent_observation_message(observation))
-        elif step.get("followup_message"):
-            sub_messages.append({"role": "user", "content": str(step["followup_message"])})
-    if sub_messages[-1]["role"] != "assistant":
-        raise ValueError(f"pair {pair_id}: subagent trace does not end with an assistant action")
-    try:
-        final_action = json.loads(sub_messages[-1]["content"])
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"pair {pair_id}: final subagent response is not JSON") from exc
-    if final_action.get("action") != "answer" or str(final_action.get("answer", "")).strip() != answer:
-        raise ValueError(f"pair {pair_id}: subagent final answer does not match the verified pair answer")
+    # ---- subagent example: gold docs + whole negatives up to the window
+    gold_docs = start_documents(partition, corpus, root_uid, "subagent")
+    sub_messages = subagent_initial_messages(
+        state,
+        question,
+        prompts,
+        gold_docs or None,
+        negative_docids_list,
+        corpus,
+        context_budget_tokens,
+        tokenizer,
+    )
+    if sub_messages[-1]["role"] != "user":
+        raise ValueError(f"pair {pair_id}: subagent messages do not end with the user question")
+    sub_answer_text = json.dumps({"answer": answer}, ensure_ascii=False)
+    sub_messages.append({"role": "assistant", "content": sub_answer_text})
     sub_example, sub_prompt_tokens, sub_target_tokens = _example_token_counts(
         sha256_json(["sft-example-v1", "subagent", pair_id]),
         pair_id,
@@ -239,6 +249,9 @@ def build_sft_role_examples(
     shard_count: int = 1,
     tokenizer: TokenCounter | None = None,
     source_export_manifest: dict[str, Any] | None = None,
+    partition: dict[str, dict[str, set[str]]] | None = None,
+    corpus: Any = None,
+    context_budget_tokens: int = 24000,
 ) -> dict[str, Any]:
     """Stream exported verified pairs into sharded role-example chat JSONL."""
     export_dir = Path(export_dir)
@@ -253,6 +266,9 @@ def build_sft_role_examples(
     prompts = PromptRegistry.load_default()
     tokenizer = tokenizer or SimpleTokenizer()
     shard_count = max(1, int(shard_count))
+    negative_ids = (
+        negative_docids(partition, corpus) if partition and corpus is not None else None
+    )
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = out_dir.parent / f".{out_dir.name}.tmp-{uuid.uuid4().hex[:10]}"
@@ -267,6 +283,7 @@ def build_sft_role_examples(
     assistant_turns = {"orchestrator": 0, "subagent": 0}
     target_tokens = {"orchestrator": 0, "subagent": 0}
     prompt_tokens = {"orchestrator": 0, "subagent": 0}
+    max_total_tokens = {"orchestrator": 0, "subagent": 0}
     roots: set[str] = set()
     try:
         for pair in iter_shard_records(export_dir, "sft_pairs"):
@@ -278,7 +295,15 @@ def build_sft_role_examples(
             seen_pair_ids.add(pair_id)
             n_pairs += 1
             roots.add(str(pair["root_uid"]))
-            for example, prompt_count, target_count in _build_pair_examples(pair, prompts, tokenizer):
+            for example, prompt_count, target_count in _build_pair_examples(
+                pair,
+                prompts,
+                tokenizer,
+                partition=partition,
+                corpus=corpus,
+                negative_docids_list=negative_ids,
+                context_budget_tokens=context_budget_tokens,
+            ):
                 example_id = example["example_id"]
                 if example_id in seen_example_ids:
                     raise RuntimeError(f"duplicate example_id: {example_id}")
@@ -289,6 +314,9 @@ def build_sft_role_examples(
                 assistant_turns[role] += int(meta["assistant_turns"])
                 target_tokens[role] += int(target_count)
                 prompt_tokens[role] += int(prompt_count)
+                max_total_tokens[role] = max(
+                    int(max_total_tokens[role]), int(meta["total_tokens"])
+                )
                 writer.write(str(meta["root_uid"]), example)
         files = writer.close()
         manifest = {
@@ -316,6 +344,42 @@ def build_sft_role_examples(
                 "prompt_tokens_by_role": prompt_tokens,
                 "target_tokens_by_role": target_tokens,
                 "total_tokens": int(sum(prompt_tokens.values()) + sum(target_tokens.values())),
+            },
+            "efficiency": {
+                "by_role": {
+                    role: {
+                        "examples": int(counts_by_role[role]),
+                        "total_tokens": int(prompt_tokens[role] + target_tokens[role]),
+                        "mean_prompt_tokens": round(
+                            prompt_tokens[role] / counts_by_role[role], 2
+                        )
+                        if counts_by_role[role]
+                        else 0.0,
+                        "mean_target_tokens": round(
+                            target_tokens[role] / counts_by_role[role], 2
+                        )
+                        if counts_by_role[role]
+                        else 0.0,
+                        "mean_total_tokens": round(
+                            (prompt_tokens[role] + target_tokens[role])
+                            / counts_by_role[role],
+                            2,
+                        )
+                        if counts_by_role[role]
+                        else 0.0,
+                        "max_total_tokens": max_total_tokens[role],
+                        "mean_assistant_turns": round(
+                            assistant_turns[role] / counts_by_role[role], 2
+                        )
+                        if counts_by_role[role]
+                        else 0.0,
+                    }
+                    for role in ("orchestrator", "subagent")
+                },
+                "total_tokens": int(
+                    sum(prompt_tokens.values()) + sum(target_tokens.values())
+                ),
+                "total_assistant_turns": int(sum(assistant_turns.values())),
             },
             "datasets": {
                 DATASET_NAME: {

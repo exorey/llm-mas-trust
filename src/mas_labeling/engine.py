@@ -9,7 +9,7 @@ Per node (root depth = 1, leaves at depth >= D_max):
      the baseline already measured - no resampling, no budget charge);
   4. saturation stop (p_pre >= p_stop) and exact early-stop when no n_post in
      0..K can pass the configured gates;
-  5. N candidates at fixed s_pre (orchestrator question + subagent tool loop);
+  5. N candidates at fixed s_pre (orchestrator question + subagent answer from provided documents);
   6. K solver samples per valid candidate at s_post_i = s_pre (+) candidate_i;
   7. hard gates (accuracy gate always on), deterministic near-dup dedup before
      selection, quota, budget-aware adaptive M;
@@ -17,8 +17,8 @@ Per node (root depth = 1, leaves at depth >= D_max):
      over children reconstructed as s_pre' = s_pre (+) pair; each child
      inherits its parent candidate's n_post as n_pre.
 
-Ground truth lives only in `Scorer`; solver prompts, candidate prompts, tool
-messages, caches and exports never receive it.
+Ground truth lives only in `Scorer`; solver prompts, candidate prompts,
+caches and exports never receive it.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import LabelingConfig, config_hash as compute_config_hash
-from .corpus import SQLiteCorpus, execute_tool
+from .corpus import SQLiteCorpus
 from .dedup import fingerprint, jaccard, canonical_pair_hash
 from .llm import LLMRequest, LLMResponse
 from .metrics import (
@@ -47,21 +47,18 @@ from .metrics import (
     rank_key,
     smoothed_p,
 )
+from .partition import negative_docids, start_documents
 from .roles import (
     PromptRegistry,
-    action_text,
     orchestrator_messages,
     solver_messages,
     subagent_initial_messages,
-    subagent_observation_message,
 )
 from .sampler import BudgetExhausted, FormatError, Sampler
 from .state import AgentState
 from .storage import Storage
 from .tokenizer import TokenCounter
 from .utils import sha256_json, stable_seed, utc_now
-
-ALLOWED_ACTIONS = {"search", "read", "answer"}
 
 
 def node_id_for(root_uid: str, parent_node_id: str | None, state_hash: str) -> str:
@@ -87,42 +84,12 @@ def _validate_solver(obj: dict[str, Any]) -> None:
         raise ValueError("solver answer must be a non-empty string")
 
 
-def _make_action_validator(tools_enabled: bool):
-    def validate(obj: dict[str, Any]) -> None:
-        action = obj.get("action")
-        if action not in ALLOWED_ACTIONS:
-            raise ValueError("action must be one of search, read, answer")
-        if action == "answer":
-            if set(obj) != {"action", "answer"}:
-                raise ValueError("answer action must have exactly action and answer")
-            ans = obj.get("answer")
-            if not isinstance(ans, str) or not ans.strip():
-                raise ValueError("answer action requires a non-empty answer string")
-        elif action == "search":
-            if not tools_enabled:
-                raise ValueError("search tool is disabled in this run")
-            if not set(obj) <= {"action", "query", "top_k"}:
-                raise ValueError("search action has unexpected keys")
-            if not isinstance(obj.get("query"), str) or not obj["query"].strip():
-                raise ValueError("search action requires a non-empty query")
-            if "top_k" in obj and (
-                isinstance(obj["top_k"], bool) or not isinstance(obj["top_k"], int)
-            ):
-                raise ValueError("top_k must be an integer")
-        elif action == "read":
-            if not tools_enabled:
-                raise ValueError("read tool is disabled in this run")
-            if not set(obj) <= {"action", "docid", "offset", "limit"}:
-                raise ValueError("read action has unexpected keys")
-            if not isinstance(obj.get("docid"), str) or not obj["docid"].strip():
-                raise ValueError("read action requires a non-empty docid")
-            for key in ("offset", "limit"):
-                if key in obj and (
-                    isinstance(obj[key], bool) or not isinstance(obj[key], int)
-                ):
-                    raise ValueError(f"{key} must be an integer")
-
-    return validate
+def _validate_answer(obj: dict[str, Any]) -> None:
+    if not isinstance(obj, dict) or "answer" not in obj:
+        raise ValueError("subagent must return an object with an answer key")
+    answer = obj.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("subagent answer must be a non-empty string")
 
 
 class RunBudgetStop(RuntimeError):
@@ -162,6 +129,7 @@ class LabelingEngine:
         run_id: str,
         cfg_hash: str | None = None,
         corpus_version: str | None = None,
+        partition: dict[str, dict[str, set[str]]] | None = None,
     ):
         self.config = config
         self.storage = storage
@@ -170,6 +138,7 @@ class LabelingEngine:
         self.prompts = prompts
         self.sampler = sampler
         self.corpus = corpus
+        self.partition = partition
         self.run_id = run_id
         self.cfg_hash = cfg_hash or compute_config_hash(config)
         self.corpus_version = (
@@ -180,8 +149,6 @@ class LabelingEngine:
         self.master_seed = int(config.run.seed)
         self._stop_event = False
         self._stop_reason: str | None = None
-        self._tools_enabled = bool(config.tools.kind == "sqlite" and corpus is not None)
-        self._action_validator = _make_action_validator(self._tools_enabled)
 
     # ------------------------------------------------------------------ helpers
     def _versions(self) -> dict[str, Any]:
@@ -247,8 +214,6 @@ class LabelingEngine:
         m_cap: int | None = None,
         quota_left: int | None = None,
         quota_limited: bool = False,
-        tool_cache_hits: int = 0,
-        tool_cache_misses: int = 0,
         communication_generated: int = 0,
         communication_selected: int = 0,
         extra: dict[str, Any] | None = None,
@@ -272,8 +237,6 @@ class LabelingEngine:
             "m_cap": m_cap,
             "quota_left": quota_left,
             "quota_limited": bool(quota_limited),
-            "tool_cache_hits": int(tool_cache_hits),
-            "tool_cache_misses": int(tool_cache_misses),
             "communication_tokens_generated": int(communication_generated),
             "communication_tokens_selected": int(communication_selected),
             "cache_hits": int(self.sampler.node_counters(root_uid, node_id)["cache_hits"]),
@@ -345,72 +308,6 @@ class LabelingEngine:
         scores = await asyncio.gather(*(one(j) for j in range(k)))
         return int(sum(scores))
 
-    # ------------------------------------------------------------------ tools
-    def _normalize_tool_payload(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-        tools = self.config.tools
-        if action == "search":
-            requested_k = payload.get("top_k")
-            top_k = int(requested_k) if requested_k is not None else tools.top_k
-            top_k = max(1, min(top_k, tools.agent_max_top_k))
-            return {"query": str(payload["query"]).strip(), "top_k": top_k}
-        requested_offset = payload.get("offset")
-        requested_limit = payload.get("limit")
-        offset = max(0, int(requested_offset)) if requested_offset is not None else 0
-        limit = int(requested_limit) if requested_limit is not None else tools.read_chars
-        limit = max(tools.min_read_chars, min(limit, tools.read_chars))
-        return {"docid": str(payload["docid"]).strip(), "offset": offset, "limit": limit}
-
-    def _execute_tool_cached(
-        self,
-        action: str,
-        payload: dict[str, Any],
-        *,
-        root_uid: str,
-        node_id: str,
-    ) -> tuple[dict[str, Any], bool]:
-        """Return (observation, cache_hit)."""
-        if not self._tools_enabled or self.corpus is None:
-            return {"ok": False, "error": f"{action} tool is disabled"}, False
-        normalized = self._normalize_tool_payload(action, payload)
-        tools = self.config.tools
-        cache_key = sha256_json(
-            {
-                "tool_version": 2,
-                "corpus_version": self.corpus_version,
-                "action": action,
-                "payload": normalized,
-                "top_k": tools.top_k,
-                "max_top_k": tools.max_top_k,
-                "snippet_chars": tools.snippet_chars,
-                "snippet_tokens": tools.snippet_tokens,
-                "read_chars": tools.read_chars,
-                "min_read_chars": tools.min_read_chars,
-                "max_search_terms": tools.max_search_terms,
-                "flat_score_fanout": tools.flat_score_fanout,
-                "fanout_top_k": tools.fanout_top_k,
-                "flat_score_window": tools.flat_score_window,
-                "flat_score_epsilon": tools.flat_score_epsilon,
-                "read_zero_offset_tail_chars": tools.read_zero_offset_tail_chars,
-            }
-        )
-        if tools.cache:
-            cached = self.storage.get_tool_cache(cache_key)
-            if cached is not None:
-                return cached, True
-        try:
-            observation = execute_tool(self.corpus, tools, action, normalized)
-        except Exception as exc:  # bad tool arguments must not kill the root
-            observation = {"ok": False, "error": f"tool execution failed: {exc}"}
-        if tools.cache:
-            self.storage.put_tool_cache(
-                cache_key=cache_key,
-                corpus_version=self.corpus_version,
-                action=action,
-                payload_hash=sha256_json(normalized),
-                result=observation,
-            )
-        return observation, False
-
     # ------------------------------------------------------------------ candidates
     async def _generate_candidate(
         self,
@@ -434,9 +331,15 @@ class LabelingEngine:
         # ---- orchestrator
         orch_cfg = self.config.model_for("orchestrator")
         orch_prompt = self.prompts.orchestrator
+        orchestrator_evidence_documents = start_documents(
+            self.partition, self.corpus, root_uid, "orchestrator"
+        )
         orch_request = LLMRequest(
             role="orchestrator",
-            messages=orchestrator_messages(state, candidate_idx, self.prompts),
+            messages=orchestrator_messages(
+                state, self.prompts,
+                evidence_documents=orchestrator_evidence_documents,
+            ),
             model=orch_cfg.model,
             temperature=tau,
             max_tokens=orch_cfg.max_tokens,
@@ -463,147 +366,70 @@ class LabelingEngine:
                 "answer": "",
                 "error": f"orchestrator format failure: {exc}",
                 "generation": None,
-                "tool_cache_hits": 0,
-                "tool_cache_misses": 0,
             }
         question = str(orch_payload["question"]).strip()
-        question_response = action_text({"question": question})
+        import json as _json
 
-        # ---- subagent tool loop at unchanged s_pre
+        question_response = _json.dumps({"question": question}, ensure_ascii=False)
+
+        # ---- subagent data context at unchanged s_pre: full golden doc texts,
+        #      remaining context window filled with whole negative doc texts.
         sub_cfg = self.config.model_for("subagent")
         sub_prompt = self.prompts.subagent
-        messages = subagent_initial_messages(state, question, self.prompts)
-        steps: list[dict[str, Any]] = []
-        tool_hits = 0
-        tool_misses = 0
-        max_tool_rounds = self.config.tools.max_tool_rounds if self._tools_enabled else 0
-        tool_rounds_left = max_tool_rounds
-        force_final = False
-        final_answer: str | None = None
-        step_idx = 0
-        max_steps = max_tool_rounds + self.config.tools.finalize_grace_steps
-        while step_idx < max_steps:
-            seed = stable_seed(
-                self.master_seed, "subagent", state_hash, candidate_idx, step_idx
+        gold_documents = start_documents(self.partition, self.corpus, root_uid, "subagent")
+        negative_docids_list = negative_docids(self.partition, self.corpus)
+        context_budget = int(getattr(self.config.run, "context_max_tokens", None) or 24000)
+        messages = subagent_initial_messages(
+            state,
+            question,
+            self.prompts,
+            gold_documents,
+            negative_docids_list,
+            self.corpus,
+            context_budget,
+            self.tokenizer,
+        )
+        sub_request = LLMRequest(
+            role="subagent",
+            messages=messages,
+            model=sub_cfg.model,
+            temperature=sub_tau,
+            max_tokens=sub_cfg.max_tokens,
+            seed=stable_seed(self.master_seed, "subagent", state_hash, candidate_idx),
+            sample_slot="subagent",
+            sample_idx=candidate_idx,
+            prompt_version=sub_prompt.version,
+            prompt_sha256=sub_prompt.sha256,
+            state_hash=state_hash,
+            metadata={**metadata_base, "question": question},
+        )
+        try:
+            sub_payload, _ = await self.sampler.generate_json(
+                sub_request, root_uid=root_uid, node_id=node_id, validator=_validate_answer
             )
-            request = LLMRequest(
-                role="subagent",
-                messages=list(messages),
-                model=sub_cfg.model,
-                temperature=sub_tau,
-                max_tokens=sub_cfg.max_tokens,
-                seed=seed,
-                sample_slot="subagent",
-                sample_idx=candidate_idx,
-                prompt_version=sub_prompt.version,
-                prompt_sha256=sub_prompt.sha256,
-                state_hash=state_hash,
-                metadata={
-                    **metadata_base,
-                    "question": question,
-                    "tool_step": max_tool_rounds - tool_rounds_left,
-                    "force_final": force_final,
-                },
-            )
-            try:
-                payload, _ = await self.sampler.generate_json(
-                    request,
-                    root_uid=root_uid,
-                    node_id=node_id,
-                    validator=self._action_validator,
-                )
-            except FormatError as exc:
-                return {
-                    "i": candidate_idx,
-                    "status": "failed",
-                    "question": question,
-                    "answer": "",
-                    "error": f"subagent format failure: {exc}",
-                    "generation": None,
-                    "tool_cache_hits": tool_hits,
-                    "tool_cache_misses": tool_misses,
-                }
-            action = str(payload["action"])
-            if action == "answer":
-                final_answer = str(payload["answer"]).strip()
-                response_text = action_text({"action": "answer", "answer": final_answer})
-                steps.append({"response": response_text, "observation": None})
-                break
-            # A tool action.
-            if force_final or tool_rounds_left <= 0:
-                response_text = action_text(self._normalize_action_for_trace(action, payload))
-                correction = (
-                    "Tool-call budget is exhausted. Do not call another tool. "
-                    'Return only {"action":"answer","answer":"..."} now.'
-                )
-                steps.append(
-                    {
-                        "response": response_text,
-                        "observation": None,
-                        "followup_message": correction,
-                    }
-                )
-                messages.append({"role": "assistant", "content": response_text})
-                messages.append({"role": "user", "content": correction})
-                force_final = True
-                step_idx += 1
-                continue
-            observation, cache_hit = self._execute_tool_cached(
-                action, payload, root_uid=root_uid, node_id=node_id
-            )
-            if cache_hit:
-                tool_hits += 1
-            else:
-                tool_misses += 1
-            step_payload = self._normalize_action_for_trace(action, payload)
-            response_text = action_text(step_payload)
-            steps.append({"response": response_text, "observation": observation})
-            messages.append({"role": "assistant", "content": response_text})
-            messages.append(subagent_observation_message(observation))
-            tool_rounds_left -= 1
-            step_idx += 1
-        if final_answer is None:
+            final_answer = str(sub_payload.get("answer") or "").strip()
+        except FormatError as exc:
             return {
                 "i": candidate_idx,
                 "status": "failed",
                 "question": question,
                 "answer": "",
-                "error": "subagent did not produce a final answer within the tool-call budget",
+                "error": f"subagent answer format failure: {exc}",
                 "generation": None,
-                "tool_cache_hits": tool_hits,
-                "tool_cache_misses": tool_misses,
             }
+        status = "ok" if final_answer else "failed"
         return {
             "i": candidate_idx,
-            "status": "ok",
+            "status": status,
             "question": question,
             "answer": final_answer,
-            "error": None,
+            "error": None if final_answer else "empty subagent answer",
             "generation": {
                 "question_response": question_response,
                 "question": question,
-                "subagent_steps": steps,
+                "subagent_steps": [],
             },
-            "tool_cache_hits": tool_hits,
-            "tool_cache_misses": tool_misses,
         }
-
-    def _normalize_action_for_trace(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Canonical tool action used both in live messages and SFT traces."""
-        if action == "search":
-            query = str(payload["query"]).strip()
-            out: dict[str, Any] = {"action": "search", "query": query}
-            if "top_k" in payload:
-                out["top_k"] = int(payload["top_k"])
-            return out
-        if action == "read":
-            out = {"action": "read", "docid": str(payload["docid"]).strip()}
-            if "offset" in payload:
-                out["offset"] = int(payload["offset"])
-            if "limit" in payload:
-                out["limit"] = int(payload["limit"])
-            return out
-        return {"action": action}
 
     # ------------------------------------------------------------------ node
     async def _process_node(
@@ -1186,8 +1012,6 @@ class LabelingEngine:
         result["children"] = [r["child_node_id"] for r in selected_records]
         result["sft_pairs"] = [r["pair_id"] for r in selected_records]
         result["selected_records"] = selected_records
-        tool_hits = sum(int(c.get("tool_cache_hits", 0)) for c in candidate_runs)
-        tool_misses = sum(int(c.get("tool_cache_misses", 0)) for c in candidate_runs)
         comm_generated = sum(int(c["tokens"]) for c in candidates if c["status"] != "generation_failed")
         result["stats"] = self._node_stats(
             root_uid=root_uid,
@@ -1204,8 +1028,6 @@ class LabelingEngine:
             m_cap=m_cap,
             quota_left=quota_left,
             quota_limited=quota_limited,
-            tool_cache_hits=tool_hits,
-            tool_cache_misses=tool_misses,
             communication_generated=comm_generated,
             communication_selected=comm_selected,
             extra={

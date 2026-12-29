@@ -103,17 +103,13 @@ tools:
   kind: sqlite
   db_path: data/browsecomp/corpus.sqlite3
   corpus_version: null
-  top_k: 5
-  snippet_chars: 700
-  read_chars: 2400
-  max_tool_rounds: 4
-  cache: true
 
 data:
   roots_path: data/browsecomp/roots.jsonl
   gold_path: data/browsecomp/gold.jsonl
   eval_fraction: 0.2
   split_salt: browsecomp-plus-labeling-v1
+  qrels_dir: data/browsecomp/qrels
 
 cascade:
   mode: "screen"

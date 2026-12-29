@@ -6,7 +6,7 @@ huggingface_hub>=0.25,<2.0
 pyarrow>=15.0
 pytest>=8.0
 transformers>=4.44,<5.0
-# vLLM must be installed separately on the A100 host (GPU):
+# vLLM must be installed separately on the GPU host:
 #   pip install 'vllm>=0.6'
 # Optional for HF tokenizer counting / training:
 # torch>=2.3

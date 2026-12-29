@@ -338,10 +338,9 @@ def test_build_browsecomp_corpus_from_local_parquet(tmp_path):
     assert manifest["source"]["repo"] == "Tevatron/browsecomp-plus-corpus"
     corpus = SQLiteCorpus(db_path, version=result["corpus_version"])
     try:
-        hits = corpus.search("zeta3", top_k=3)
-        assert [h.docid for h in hits] == ["doc-3"]
-        assert "zeta3" in hits[0].snippet
-        assert corpus.read("doc-4").found is True
+        assert "zeta3" in corpus.text_by_docid("doc-3")
+        assert corpus.text_by_docid("doc-4") is not None
+        assert corpus.text_by_docid("missing") is None
         assert corpus.version == result["corpus_version"]
     finally:
         corpus.close()
